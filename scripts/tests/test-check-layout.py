@@ -13,6 +13,7 @@ class CheckLayoutTests(unittest.TestCase):
     def test_allows_root_agents_and_github_community_files(self):
         errors = check_layout.check_paths([
             "AGENTS.md",
+            "CITATION.cff",
             "README.md",
             ".github/CONTRIBUTING.md",
             ".github/SECURITY.md",

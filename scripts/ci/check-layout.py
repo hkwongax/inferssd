@@ -9,8 +9,8 @@ DIRECTORIES = {"engine", "framework", "bench", "tests", "scripts", "docs", ".git
 FILES = {
     ".clang-format", ".clang-tidy", ".dockerignore", ".editorconfig", ".gitattributes",
     ".gitignore", ".gitleaks.toml", ".gitleaksignore",
-    "AGENTS.md", "CHANGELOG.md", "CMakeLists.txt", "CMakePresets.json", "LICENSE",
-    "NOTICE", "README.md",
+    "AGENTS.md", "CHANGELOG.md", "CITATION.cff", "CMakeLists.txt", "CMakePresets.json",
+    "LICENSE", "NOTICE", "README.md",
 }
 FORBIDDEN_AI_DIRS = {".agents", ".claude", ".codex", ".cursor"}
 FORBIDDEN_AI_PREFIXES = (".github/instructions/",)

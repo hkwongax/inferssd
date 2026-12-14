@@ -1,0 +1,43 @@
+cff-version: 1.2.0
+type: software
+title: "InferSSD"
+message: "If you use InferSSD in research, please cite both the SSD-LLaMA paper and this repository."
+abstract: "Run large mixture-of-experts (MoE) models larger than available RAM or VRAM by streaming experts from SSD. Built on llama.cpp and derived from the SSD-LLaMA research system."
+authors:
+  - name: "WiCi AI"
+    website: "https://wici.ai"
+repository-code: "https://github.com/wici-ai/inferssd"
+url: "https://wici.ai/inferssd"
+license: Apache-2.0
+keywords:
+  - llm-inference
+  - mixture-of-experts
+  - moe
+  - ssd
+  - offloading
+  - llama-cpp
+  - gguf
+references:
+  - type: article
+    title: "SSD-LLaMA: SSD-Native Inference for Trillion-Parameter MoE at 1+ Token/s on a Consumer PC"
+    authors:
+      - family-names: "Liang"
+        given-names: "Fangzhou"
+      - family-names: "Shen"
+        given-names: "Yibin"
+      - family-names: "Hu"
+        given-names: "Jianmin"
+      - family-names: "Xu"
+        given-names: "Jiayang"
+      - family-names: "Gao"
+        given-names: "Hanchi"
+      - family-names: "Xu"
+        given-names: "Minxian"
+      - family-names: "Meng"
+        given-names: "Zili"
+    year: 2026
+    date-published: "2026-09-16"
+    journal: "arXiv"
+    doi: "10.48550/arXiv.2609.18110"
+    url: "https://arxiv.org/abs/2609.18110"
+    license: CC-BY-NC-ND-4.0

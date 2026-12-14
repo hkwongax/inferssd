@@ -208,6 +208,25 @@ See the [quick start](docs/getting-started/quickstart.md#one-command-installatio
 
 Contributions are welcome, including hardware results and improvements to expert I/O, caching, and batching. See the [engineering and contribution guide](AGENTS.md).
 
+## Citation
+
+InferSSD is derived from the [SSD-LLaMA](https://arxiv.org/abs/2609.18110) research system and extends it beyond the original prototype with broader model, quantization, and platform support as well as further expert loading, caching, and CPU/GPU scheduling optimizations. No single InferSSD release or commit corresponds to the paper's experiments.
+
+If you use InferSSD in research, please cite both this repository (see [CITATION.cff](CITATION.cff) or GitHub's **Cite this repository** button) and the SSD-LLaMA paper:
+
+```bibtex
+@misc{liang2026ssdllamassdnativeinferencetrillionparameter,
+  title         = {SSD-LLaMA: SSD-Native Inference for Trillion-Parameter MoE at 1+ Token/s on a Consumer PC},
+  author        = {Fangzhou Liang and Yibin Shen and Jianmin Hu and Jiayang Xu and Hanchi Gao and Minxian Xu and Zili Meng},
+  year          = {2026},
+  eprint        = {2609.18110},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.DC},
+  doi           = {10.48550/arXiv.2609.18110},
+  url           = {https://arxiv.org/abs/2609.18110},
+}
+```
+
 ## Acknowledgments and license
 
 Built on [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp), with thanks to their contributors and the model-adaptation community.

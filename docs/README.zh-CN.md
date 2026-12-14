@@ -97,6 +97,8 @@ inferssd serve -m ~/models/deepseek/UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-0
 
 ## 致谢和许可证
 
+InferSSD 衍生自 [SSD-LLaMA](https://arxiv.org/abs/2609.18110) 研究系统，并在原始原型之外扩展了更广泛的模型、量化和平台支持，以及专家加载、缓存与 CPU/GPU 调度优化。如果在研究中使用 InferSSD，请同时引用 SSD-LLaMA 论文和本代码仓库，详见 [CITATION.cff](../CITATION.cff) 与英文 README 的 [Citation](../README.md#citation)。
+
 InferSSD 基于 [llama.cpp 和 ggml](https://github.com/ggml-org/llama.cpp) 构建，感谢它们的贡献者和模型适配社区。
 
 InferSSD 采用 [Apache-2.0](../LICENSE) 许可证。内置的 llama.cpp/ggml 和其他第三方组件保留各自的许可证和声明，见 [NOTICE](../NOTICE)。模型权重仍受发布者的许可证约束。
