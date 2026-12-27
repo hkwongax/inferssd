@@ -25,6 +25,7 @@ from test_strategy_inputs import (
     EngineHost,
     RuntimeHost,
     deepseek_like,
+    dense,
     engine_facts,
     moe,
     muse_like,
@@ -189,6 +190,95 @@ def test_cli_file_and_thread_values_win(tmp_path):
     assert receipt["dropped"] == ["threads.decode", "threads.batch"]
     assert list(receipt["chosen"]["settings"]) == ["cpu.io_cpus"]
     assert receipt["chosen"]["threads"] == {} and receipt["chosen"]["server_args"] == []
+
+
+@pytest.mark.parametrize(
+    ("context", "batch", "ubatch", "expected_batch", "expected_ubatch", "expected_kept"),
+    [
+        (None, 2048, None, 2048, 2048, ["server -b"]),
+        (None, None, 512, 1048576, 512, ["server -ub"]),
+        (4096, None, 512, 4096, 512, ["server -ub"]),
+        (None, 2048, 512, 2048, 512, ["server -b", "server -ub"]),
+    ],
+)
+def test_one_pass_kept_batch_sizes_are_written_to_strategy_json(
+    tmp_path, context, batch, ubatch, expected_batch, expected_ubatch, expected_kept
+):
+    inputs, spec, _, adapter, out = strategic(tmp_path)
+    spec = replace(spec, context=context, batch=batch, ubatch=ubatch)
+    result, line, stderr = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and stderr == ""
+    argv = list(result.argv)
+    assert argv[argv.index("-b") : argv.index("-b") + 4] == [
+        "-b",
+        str(expected_batch),
+        "-ub",
+        str(expected_ubatch),
+    ]
+    assert (line["launch"]["batch"], line["launch"]["ubatch"]) == (
+        expected_batch,
+        expected_ubatch,
+    )
+    receipt = json.loads((out / "strategy.json").read_text())
+    assert receipt == line["strategy"]
+    assert receipt["kept"] == expected_kept
+
+
+def test_one_pass_kept_batch_sizes_follow_existing_kept_entries(tmp_path):
+    inputs, spec, _, adapter, out = strategic(tmp_path)
+    spec = replace(
+        spec,
+        overrides=spec.overrides + (("cpu.decode_participants", "2"),),
+        batch=2048,
+        ubatch=512,
+    )
+    inputs = replace(inputs, extra=("--ctx-checkpoints", "2"))
+    result, line, stderr = resolved(inputs, spec, adapter, out)
+    assert result.code == 0 and stderr == ""
+    receipt = json.loads((out / "strategy.json").read_text())
+    assert receipt == line["strategy"]
+    assert receipt["kept"] == [
+        "cpu.decode_participants",
+        "server --ctx-checkpoints",
+        "server -b",
+        "server -ub",
+    ]
+
+
+def test_non_one_pass_batch_sizes_do_not_add_kept_entries(tmp_path):
+    # Dense model: strategy runs without one-pass prefill, so batch sizes are not in kept.
+    dense_inputs, dense_spec, dense_host, dense_adapter, dense_out = strategic(tmp_path / "dense")
+    dense_host["model_facts"] = recorded_facts(*dense("gemma4"), path=dense_spec.model)
+    dense_result, dense_line, dense_stderr = resolved(
+        replace(dense_inputs, profile=""),
+        replace(dense_spec, settings_file=None, overrides=(), batch=2048, ubatch=512),
+        dense_adapter,
+        dense_out,
+    )
+    assert dense_result.code == 0 and dense_stderr == ""
+    dense_argv = list(dense_result.argv)
+    assert dense_argv[dense_argv.index("-b") : dense_argv.index("-b") + 4] == [
+        "-b",
+        "2048",
+        "-ub",
+        "512",
+    ]
+    dense_receipt = json.loads((dense_out / "strategy.json").read_text())
+    assert dense_receipt == dense_line["strategy"]
+    assert dense_receipt["kept"] == []
+
+    # Skipped strategy: receipt has no "kept" list and stays unchanged with batch overrides.
+    skip_inputs, skip_spec, skip_host, skip_adapter, skip_out = strategic(tmp_path / "skipped")
+    del skip_host["machine_characteristics"]
+    skip_result, skip_line, _ = resolved(
+        skip_inputs,
+        replace(skip_spec, batch=2048, ubatch=512),
+        skip_adapter,
+        skip_out,
+    )
+    assert skip_result.code == 0
+    skip_receipt = json.loads((skip_out / "strategy.json").read_text())
+    assert skip_receipt == skip_line["strategy"] == {"skipped": "no machine characteristics"}
 
 
 def test_the_servers_own_checkpoint_variable_wins(tmp_path):

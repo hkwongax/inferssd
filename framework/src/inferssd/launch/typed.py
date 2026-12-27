@@ -1068,12 +1068,16 @@ def _resolve(
     telemetry = os_path.join(directory, "native-events.jsonl")
     s.ask("write_exclusive", settings, materialized_settings(value))
     if planned is not None:
+        if planned.one_pass:
+            given_sizes = [
+                name for name, size in (("-b", spec.batch), ("-ub", spec.ubatch)) if size
+            ]
+            cast(list[str], planned.receipt["kept"]).extend(
+                "server " + name for name in given_sizes
+            )
         receipt = json.dumps(planned.receipt, ensure_ascii=False, indent=2) + "\n"
         s.ask("write_exclusive", os_path.join(directory, "strategy.json"), receipt)
     context, batch, ubatch = pass_sizes(planned)
-    if planned is not None and planned.one_pass:
-        given_sizes = [name for name, size in (("-b", spec.batch), ("-ub", spec.ubatch)) if size]
-        cast(list[str], planned.receipt["kept"]).extend("server " + name for name in given_sizes)
     command = server(value, threads, planned, settings, telemetry)
     if platform == "linux" and not contained:
         s.scope = systemd_memory_scope_command(memory, uid=cast(int, uid))
