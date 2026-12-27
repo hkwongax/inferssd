@@ -7,6 +7,7 @@ import io
 import json
 import os
 import sys
+import warnings
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -61,6 +62,34 @@ def test_download_rejects_paths_windows_can_reinterpret(name, monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     with pytest.raises(ValueError, match="cannot be stored on Windows"):
         hub.check_filename(name)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["Model-Q4_K_M.gguf", "shards/Model-Q4_K_M-00001-of-00002.gguf", "model.nul", "COM0.gguf"],
+)
+def test_check_filename_accepts_valid_windows_paths_without_deprecation(name, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        hub.check_filename(name)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["NUL.gguf", "CON/model.gguf", "shards/COM1.gguf", "dir/LPT9.gguf", "AUX"],
+)
+def test_check_filename_rejects_reserved_windows_names_without_deprecation(name, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        with pytest.raises(ValueError, match="cannot be stored on Windows"):
+            hub.check_filename(name)
+
+
+def test_check_filename_allows_windows_reserved_names_on_posix(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    hub.check_filename("NUL.gguf")
 
 
 def test_qwen4_download_requests_catalog_quant_uniquely(tmp_path, fake_hub):

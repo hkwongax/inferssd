@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import re
 import shutil
 import sys
@@ -43,13 +44,22 @@ def selection(reference: str) -> tuple[str, str]:
     return repo, quant
 
 
+def _is_windows_reserved(part: str) -> bool:
+    # ntpath.isreserved replaced PureWindowsPath.is_reserved in 3.13 (removed in 3.15);
+    # use ntpath directly so Windows rules still apply when tested on non-Windows hosts.
+    if sys.version_info >= (3, 13):
+        return ntpath.isreserved(part)
+    else:
+        return PureWindowsPath(part).is_reserved()
+
+
 def check_filename(name: str) -> None:
     # Reject traversal and Windows drive or alternate-stream syntax on every host.
     parts = name.split("/")
     if any(part in ("", ".", "..") for part in parts) or re.search(r"[\\:\x00-\x1f]", name):
         raise ValueError("unsafe GGUF filename in Hugging Face repository")
     if sys.platform == "win32" and (
-        any(part.rstrip(" .") != part or PureWindowsPath(part).is_reserved() for part in parts)
+        any(part.rstrip(" .") != part or _is_windows_reserved(part) for part in parts)
         or re.search(r'[<>"|?*]', name)
     ):
         raise ValueError(f"GGUF filename cannot be stored on Windows: '{name}'")
