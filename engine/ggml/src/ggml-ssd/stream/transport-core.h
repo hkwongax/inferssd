@@ -77,6 +77,10 @@ struct stream_transport_ops {
 
     // Records on `compute_stream` that all reads of `item_index` have been queued.
     bool (*record_release)(void * ctx, size_t item_index, void * compute_stream, uint64_t * out_release_token) noexcept = nullptr;
+
+    // Optional override for direct-I/O alignment queries (used by tests); null calls
+    // ssd::platform::direct_alignment(fd).
+    size_t (*direct_alignment)(void * ctx, int fd) noexcept = nullptr;
 };
 
 // Non-reclaiming host admission for staging buffers allocated inside stage_alloc() while

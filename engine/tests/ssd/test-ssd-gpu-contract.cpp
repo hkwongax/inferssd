@@ -4,13 +4,21 @@
 #if !defined(__linux__)
 #include "ggml-ssd/host/ledger-native.h"
 #endif
+#include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/stream/transport-core.h"
+#include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <random>
 #include <string>
+#include <system_error>
 #include <vector>
 
 static thread_local bool fail_next_allocation = false;
@@ -441,11 +449,286 @@ static void test_transport_padded_device_range_mixed_worker_inline() {
     ssd::gpu::stream_transport_destroy(handle);
 }
 
+static void test_transport_direct_alignment_floor() {
+    namespace fs = std::filesystem;
+    struct temp_dir_guard {
+        fs::path path;
+        ~temp_dir_guard() {
+            std::error_code ec;
+            if (!path.empty()) {
+                fs::remove_all(path, ec);
+            }
+        }
+    };
+
+    auto pattern_byte = [](uint64_t idx) -> char {
+        uint64_t x = (idx + 1) * 0x9E3779B97F4A7C15ull;
+        x ^= x >> 31;
+        x *= 0xBF58476D1CE4E5B9ull;
+        return static_cast<char>(x >> 56);
+    };
+
+    const fs::path base = fs::temp_directory_path();
+    temp_dir_guard dir{ base / ("inferssd-gpu-contract-" + std::to_string(std::random_device{}())) };
+    fs::create_directories(dir.path);
+
+    const fs::path fixture_path = dir.path / "weights.bin";
+    const size_t file_bytes = 65536 + 1234; // non-4096-aligned EOF tail
+    std::vector<char> expected(file_bytes);
+    for (size_t i = 0; i < file_bytes; ++i) {
+        expected[i] = pattern_byte(uint64_t(i));
+    }
+    {
+        std::ofstream out(fixture_path, std::ios::binary | std::ios::trunc);
+        assert(bool(out));
+        out.write(expected.data(), std::streamsize(expected.size()));
+        out.close();
+        assert(bool(out));
+    }
+
+    const auto u8_path = fixture_path.u8string();
+    const std::string utf8_path(u8_path.begin(), u8_path.end());
+
+    // Poison the host mapping range so an accidental fallback read through the mapping never matches file bytes.
+    std::vector<char> mapping_range(file_bytes, char(0xCC));
+    std::vector<char> dev_mem(16384, 0);
+
+    const uint64_t offsets[3] = { 512, 3 * 4096 + 512, file_bytes - 1500 };
+    const size_t sizes[3] = { 4096, 3584, 1500 };
+    const ssd::gpu::stream_item items[3] = {
+        { "w0", mapping_range.data() + offsets[0], sizes[0], dev_mem.data() +    0,    0, dev_mem.data(),    0 },
+        { "w1", mapping_range.data() + offsets[1], sizes[1], dev_mem.data() + 4096, 4096, dev_mem.data(), 4096 },
+        { "w2", mapping_range.data() + offsets[2], sizes[2], dev_mem.data() + 7680, 7680, dev_mem.data(), 7680 },
+    };
+
+    struct chunk_rec {
+        size_t item = 0;
+        size_t slot_idx = 0;
+        size_t slot_offset = 0;
+        size_t dst_offset = 0;
+        size_t bytes = 0;
+    };
+
+    struct mock_backend {
+        std::mutex mtx;
+        size_t injected_align = 0;
+        int stage_alloc_calls = 0;
+        size_t allocated_align = 0;
+        size_t allocated_slot_bytes = 0;
+        void * raw_stage = nullptr;
+        std::vector<char *> slot_ptrs;
+        uint64_t ready_token = 0;
+        uint64_t rel_token = 0;
+        int host_copy_calls = 0;
+        std::vector<chunk_rec> chunks;
+        std::vector<std::vector<char>> captured;
+
+        ~mock_backend() {
+            std::free(raw_stage);
+            raw_stage = nullptr;
+        }
+    };
+
+    auto make_ops = [](bool stage_unpinned_host) {
+        ssd::gpu::stream_transport_ops ops{};
+        ops.stage_unpinned_host = stage_unpinned_host;
+        ops.plan_begin = [](void * p, const ssd::gpu::stream_item *, size_t, void *, uint64_t * out_barrier) noexcept {
+            auto & b = *static_cast<mock_backend *>(p);
+            std::lock_guard<std::mutex> lock(b.mtx);
+            b.rel_token = 1;
+            b.ready_token = 0;
+            if (out_barrier) { *out_barrier = 1; }
+            return true;
+        };
+        ops.plan_drop = [](void *) noexcept { return true; };
+        ops.is_pinned_host = [](void *, const void *, size_t) noexcept { return false; };
+        ops.stage_alloc = [](void * p, ssd::host::context_client *,
+                             size_t n_slots, size_t slot_bytes, size_t align, void ** out_ptrs) noexcept {
+            auto & b = *static_cast<mock_backend *>(p);
+            ++b.stage_alloc_calls;
+            b.allocated_align = align;
+            b.allocated_slot_bytes = slot_bytes;
+            if (align == 0 || n_slots == 0 || slot_bytes == 0 || !out_ptrs) {
+                return false;
+            }
+            const size_t total = slot_bytes * n_slots + 2 * align;
+            void * raw = std::malloc(total);
+            if (!raw) {
+                return false;
+            }
+            b.raw_stage = raw;
+            // Mirror cuda_stage_alloc (first + i * slot_bytes) and deterministically avoid accidental
+            // 4096-byte alignment whenever align < 4096.
+            char * first = static_cast<char *>(raw) +
+                (align - reinterpret_cast<uintptr_t>(raw) % align) % align;
+            if (align < 4096 && reinterpret_cast<uintptr_t>(first) % 4096 == 0) {
+                first += align;
+            }
+            try {
+                b.slot_ptrs.resize(n_slots);
+            } catch (...) {
+                std::free(raw);
+                b.raw_stage = nullptr;
+                return false;
+            }
+            for (size_t i = 0; i < n_slots; ++i) {
+                b.slot_ptrs[i] = first + i * slot_bytes;
+                out_ptrs[i] = b.slot_ptrs[i];
+            }
+            return true;
+        };
+        ops.stage_free = [](void * p) noexcept {
+            auto & b = *static_cast<mock_backend *>(p);
+            std::free(b.raw_stage);
+            b.raw_stage = nullptr;
+            b.slot_ptrs.clear();
+            return true;
+        };
+        ops.wait_stage_slot = [](void *, size_t, uint64_t) noexcept { return true; };
+        ops.copy_host_async = [](void * p, size_t, const ssd::gpu::stream_item &,
+                                 int64_t, uint64_t, uint64_t * out_ready) noexcept {
+            auto & b = *static_cast<mock_backend *>(p);
+            std::lock_guard<std::mutex> lock(b.mtx);
+            ++b.host_copy_calls;
+            if (out_ready) { *out_ready = ++b.ready_token; }
+            return true;
+        };
+        ops.copy_stage_chunk = [](void * p, size_t item_index, const ssd::gpu::stream_item & item,
+                                  size_t slot_idx, size_t slot_offset, size_t dst_offset_in_item, size_t bytes,
+                                  bool, int64_t, uint64_t,
+                                  uint64_t * in_out_ready, uint64_t * out_slot) noexcept {
+            auto & b = *static_cast<mock_backend *>(p);
+            std::lock_guard<std::mutex> lock(b.mtx);
+            if (slot_idx >= b.slot_ptrs.size() || item_index >= b.captured.size() ||
+                    dst_offset_in_item + bytes > item.bytes ||
+                    dst_offset_in_item + bytes > b.captured[item_index].size()) {
+                return false;
+            }
+            if (bytes > 0) {
+                std::memcpy(b.captured[item_index].data() + dst_offset_in_item,
+                            b.slot_ptrs[slot_idx] + slot_offset, bytes);
+            }
+            b.chunks.push_back({ item_index, slot_idx, slot_offset, dst_offset_in_item, bytes });
+            const uint64_t tok = ++b.ready_token;
+            if (in_out_ready) { *in_out_ready = tok; }
+            if (out_slot) { *out_slot = tok; }
+            return true;
+        };
+        ops.wait_ready = [](void *, size_t, uint64_t, void *) noexcept { return true; };
+        ops.record_release = [](void * p, size_t, void *, uint64_t * out_rel) noexcept {
+            auto & b = *static_cast<mock_backend *>(p);
+            std::lock_guard<std::mutex> lock(b.mtx);
+            if (out_rel) { *out_rel = ++b.rel_token; }
+            return true;
+        };
+        ops.direct_alignment = [](void * p, int) noexcept {
+            return static_cast<mock_backend *>(p)->injected_align;
+        };
+        return ops;
+    };
+
+    auto owner = std::make_shared<ssd::host::process_arbiter>();
+    auto made = owner->make_client();
+    assert(bool(made));
+
+    auto run_valid = [&](size_t injected_align, bool stage_unpinned_host) {
+        mock_backend b;
+        b.injected_align = injected_align;
+        b.captured.resize(3);
+        for (size_t i = 0; i < 3; ++i) {
+            b.captured[i].assign(sizes[i], 0);
+        }
+        auto ops = make_ops(stage_unpinned_host);
+        ssd::runtime_services services{};
+        services.host = made.value.get();
+        void * handle = ssd::gpu::stream_transport_create(&services, &ops, &b, nullptr, 0);
+        assert(handle != nullptr);
+
+        std::string error;
+        const int fd = ssd::platform::open_direct(utf8_path.c_str(), &error);
+        assert(fd >= 0);
+        const ssd::gpu::stream_file sf = { mapping_range.data(), uint64_t(file_bytes), fd };
+        assert(ssd::gpu::stream_transport_files(handle, &sf, 1));
+        assert(ssd::gpu::stream_transport_plan(handle, items, 3, 16384, 16384, &b));
+
+        bool ahead = false;
+        for (size_t i = 0; i < 3; ++i) {
+            assert(ssd::gpu::stream_transport_use(handle, i, &b, &ahead));
+            assert(ssd::gpu::stream_transport_release(handle, i, &b));
+        }
+
+        ssd::gpu::stream_transport_destroy(handle);
+
+        const size_t expected_align = std::max<size_t>(injected_align, 4096);
+        assert(b.stage_alloc_calls == 1);
+        assert(b.allocated_align == expected_align);
+        assert(b.allocated_slot_bytes % 4096 == 0 && b.allocated_slot_bytes % expected_align == 0);
+        assert(b.host_copy_calls == 0);
+        assert(b.chunks.size() >= 3);
+        bool seen[3] = { false, false, false };
+        bool used_nonzero_slot = false;
+        for (const auto & c : b.chunks) {
+            assert(c.item < 3);
+            assert(c.slot_offset == size_t(offsets[c.item] % expected_align));
+            assert(c.dst_offset == 0 && c.bytes == sizes[c.item]);
+            seen[c.item] = true;
+            if (c.slot_idx >= 1) {
+                used_nonzero_slot = true;
+            }
+        }
+        assert(seen[0] && seen[1] && seen[2] && used_nonzero_slot);
+        for (size_t i = 0; i < 3; ++i) {
+            assert(std::memcmp(b.captured[i].data(), expected.data() + offsets[i], sizes[i]) == 0);
+        }
+    };
+
+    // Sub-4096 alignments (Windows 512n, macOS F_NOCACHE) clamp to 4096 on both backend classes;
+    // wider sector alignments (8192) are preserved.
+    run_valid(512, false);
+    run_valid(512, true);
+    run_valid(1, false);
+    run_valid(1, true);
+    run_valid(8192, false);
+
+    // Invalid alignments (0, non-divisor of 4096, non-pow2 > 4096, and > drive_chunk) are rejected
+    // cleanly, their descriptors are closed, and items fall back to host copies.
+    for (size_t bad_align : { size_t(0), size_t(3072), size_t(6144), size_t(32) << 20 }) {
+        mock_backend b;
+        b.injected_align = bad_align;
+        auto ops = make_ops(false);
+        ssd::runtime_services services{};
+        services.host = made.value.get();
+        void * handle = ssd::gpu::stream_transport_create(&services, &ops, &b, nullptr, 0);
+        assert(handle != nullptr);
+
+        std::string error;
+        const int fd = ssd::platform::open_direct(utf8_path.c_str(), &error);
+        assert(fd >= 0);
+        const ssd::gpu::stream_file sf = { mapping_range.data(), uint64_t(file_bytes), fd };
+        assert(ssd::gpu::stream_transport_files(handle, &sf, 1));
+        assert(!ssd::platform::is_direct(fd));
+        assert(ssd::gpu::stream_transport_plan(handle, items, 3, 16384, 16384, &b));
+
+        bool ahead = false;
+        for (size_t i = 0; i < 3; ++i) {
+            assert(ssd::gpu::stream_transport_use(handle, i, &b, &ahead));
+            assert(ssd::gpu::stream_transport_release(handle, i, &b));
+        }
+
+        ssd::gpu::stream_transport_destroy(handle);
+
+        assert(b.stage_alloc_calls == 0);
+        assert(b.chunks.empty());
+        assert(b.host_copy_calls >= 3);
+    }
+}
+
 int main() {
     test_transport_owner_allocation_failure();
     test_transport_stage_nonreclaiming_admission();
     test_transport_mixed_size_wrap_wait_dependency();
     test_transport_padded_device_range_mixed_worker_inline();
+    test_transport_direct_alignment_floor();
     ssd::platform::file_identity file;
     file.device = 7; file.id_lo = 11; file.id_hi = 29; file.size = 4096;
     file.mtime_ns = 13000000017; file.ctime_ns = -1000000000 + 23; // before the epoch: -1 s + 23 ns

@@ -23,6 +23,9 @@ namespace {
 
 constexpr size_t drive_chunk = size_t(16) << 20;
 constexpr size_t drive_slots = 8;
+// ssd::io::read_ring requires 4096-byte aligned read targets on every OS and
+// 4096-byte aligned unbuffered read offsets and lengths on Windows.
+constexpr size_t read_ring_align = 4096;
 
 [[noreturn]] void fatal(const char * prefix, const char * reason) noexcept {
     std::fprintf(stderr, "%s cannot drain owned work: %s\n", prefix ? prefix : "[ssd.transport]", reason);
@@ -119,6 +122,12 @@ bool bind_thread(transport_owner & owner) noexcept {
     return !owner.ops->bind_thread || owner.ops->bind_thread(owner.backend);
 }
 
+size_t query_direct_alignment(const transport_owner & owner, int fd) noexcept {
+    return owner.ops->direct_alignment
+        ? owner.ops->direct_alignment(owner.backend, fd)
+        : ssd::platform::direct_alignment(fd);
+}
+
 uint64_t virtual_start(const stream_state & s, int64_t position) {
     const size_t n = s.items.size();
     return uint64_t(position / int64_t(n)) * s.pass_bytes + s.items[size_t(position % int64_t(n))].start;
@@ -176,9 +185,12 @@ void resolve_wait_release(const stream_state & s, int64_t position, int64_t & ou
 
 bool stage_allocate(transport_owner & owner, size_t req_align, bool need_read_ring) {
     transfer_stage & st = owner.stage;
-    const size_t eff_align = owner.ops->stage_unpinned_host ? std::max<size_t>(req_align, 4096) : req_align;
+    const size_t eff_align = req_align ? std::max<size_t>(req_align, read_ring_align) : 0;
+    if (eff_align == 0 || eff_align % req_align != 0 || eff_align % read_ring_align != 0) {
+        return false;
+    }
     if (st.allocated) {
-        if (eff_align == 0 || st.align % eff_align != 0) {
+        if (st.align % eff_align != 0) {
             return false;
         }
         if (need_read_ring && !st.ring) {
@@ -194,7 +206,7 @@ bool stage_allocate(transport_owner & owner, size_t req_align, bool need_read_ri
         }
         return true;
     }
-    if (st.failed || (need_read_ring && st.ring_failed) || !owner.host || !owner.backend || eff_align == 0) {
+    if (st.failed || (need_read_ring && st.ring_failed) || !owner.host || !owner.backend) {
         return false;
     }
 
@@ -646,7 +658,7 @@ bool stream_plan_impl(transport_owner & owner, const stream_item * items, size_t
             item.pinned = owner.ops->is_pinned_host &&
                 owner.ops->is_pinned_host(owner.backend, item.host, item.bytes);
             if (!item.pinned) {
-                if (!stage_allocate(owner, 4096, /*need_read_ring=*/false)) {
+                if (!stage_allocate(owner, read_ring_align, /*need_read_ring=*/false)) {
                     if (!stream_drop(owner)) {
                         fatal(owner.ops->log_prefix, "stream copies");
                     }
@@ -779,16 +791,19 @@ bool stream_files_impl(transport_owner & owner, const stream_file * files, size_
         file.base = static_cast<const char *>(files[i].base);
         file.bytes = files[i].bytes;
         file.fd = files[i].fd;
-        if (file.fd < 0 || !ssd::platform::is_direct(file.fd) || !ssd::platform::file_size(file.fd, file.size) ||
-                (file.align = ssd::platform::direct_alignment(file.fd)) == 0 || drive_chunk % file.align != 0) {
+        const bool direct = file.fd >= 0 && ssd::platform::is_direct(file.fd);
+        const size_t raw_align =
+            (direct && ssd::platform::file_size(file.fd, file.size)) ? query_direct_alignment(owner, file.fd) : 0;
+        const size_t align = raw_align ? std::max<size_t>(raw_align, read_ring_align) : 0;
+        if (!direct || raw_align == 0 || align % raw_align != 0 || drive_chunk % align != 0) {
             std::fprintf(stderr, "%s file %zu: not read from the drive (fd %d, direct %d, granule %zu)\n",
-                         owner.ops->log_prefix, i, file.fd,
-                         file.fd >= 0 && ssd::platform::is_direct(file.fd), file.align);
+                         owner.ops->log_prefix, i, file.fd, direct, raw_align);
             if (file.fd >= 0) {
                 ssd::platform::close_fd(file.fd);
             }
             continue;
         }
+        file.align = align;
         owner.files.push_back(file);
     }
     return true;
