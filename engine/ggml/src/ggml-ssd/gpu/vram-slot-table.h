@@ -225,15 +225,17 @@ public:
     }
     // A shrink to `keep` slots gives up the least valuable entries, not whatever the slots past `keep` hold: the moves
     // (a slot past keep, a slot below it) that bring the most valuable of those entries into empty slots first, then
-    // into the slots of entries worth less. Value is cost-weighted effective_value when priced(), breaking ties toward
-    // evicting redundant RAM-backed entries before unique VRAM-only ones, then lower raw score, then older touch.
-    // Live slots (locked, uploading, natively referenced) neither move nor take a move.
+    // preloaded slots, then active slots worth less. Preloaded entries rank between empty and active, so they never
+    // displace active entries or block active tail rescues, while still rescuing unique/higher-value preloads into
+    // empty or lower-value preloaded slots. Within a tier, value is cost-weighted effective_value when priced(),
+    // breaking ties toward evicting redundant RAM-backed entries before unique VRAM-only ones, then lower raw score,
+    // then older touch. Live slots (locked, uploading, natively referenced) neither move nor take a move.
     std::vector<std::pair<size_t,size_t>> compaction(size_t keep) const {
         std::vector<std::pair<size_t,size_t>> moves;
         if (keep >= slots.size()) return moves;
         const auto live = [](const entry & e) { return e.locked || e.uploading || e.native_refs; };
         struct compact_item {
-            bool valid = false;
+            uint8_t tier = 0; // 0: empty, 1: preloaded, 2: active (including current-prompt seeds)
             double value = -1.0;
             bool ram = false;
             double raw = 0.0;
@@ -242,18 +244,19 @@ public:
         };
         const bool evict_ram_tie = prefer_evict_ram_on_tie();
         const auto colder_value = [&](const compact_item & a, const compact_item & b) {
-            if (a.valid != b.valid) return !a.valid;
+            if (a.tier != b.tier) return a.tier < b.tier;
             if (a.value != b.value) return a.value < b.value;
             if (a.ram != b.ram) return evict_ram_tie ? a.ram : !a.ram;
             return a.raw < b.raw;
         };
         const auto make_item = [&](size_t i) {
             const entry & e = slots[i];
-            if (!e.valid) return compact_item{false, -1.0, false, 0.0, 0, i};
+            if (!e.valid) return compact_item{0, -1.0, false, 0.0, 0, i};
+            const uint8_t tier = e.preloaded ? 1 : 2;
             const bool has_ram = ram_copy(e.key);
             const double raw = score(e);
             const double val = priced() ? raw * (has_ram ? ram_saving_clamped() : drive_saving_clamped()) : raw;
-            return compact_item{true, val, has_ram, raw, e.touched, i};
+            return compact_item{tier, val, has_ram, raw, e.touched, i};
         };
         // an entry moves into a slot of its own class only: a slot holds experts of one size
         uint8_t n_classes = 1;

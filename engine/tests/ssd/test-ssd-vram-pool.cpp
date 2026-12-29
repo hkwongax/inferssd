@@ -626,5 +626,246 @@ int main() { try {
         g.invalidate();
         require(!g.slots[2].regrown, "invalidate() did not clear regrown flag");
     }
+    // Compaction ranks slots as empty < preloaded < active: released previous-prompt seeds and load
+    // preloads never displace active residents or block active tail rescues, rescue unique/higher-value
+    // preloads into empty or lower-value preloaded slots, and leave current-prompt seeds active.
+    {
+        // 1. Multi-prompt flow (plan_layer_seeds -> release_unused_seeds -> priced compaction):
+        // high-heat unique released preloaded tail entries must not evict RAM-backed active head entries.
+        {
+            vram_slot_table t(4, {1}, true, 0, true, 64, 0, 92, 32);
+            t.candidate_saving = 127.0; t.ram_saving = 127.0; t.drive_saving = 1346.0;
+            t.ram_holds = [](void *, int32_t layer, int32_t expert) {
+                return int(layer == 1 && (expert == 0 || expert == 1));
+            };
+            const ssd_vram_request active_head[2] = { request(1, 0), request(1, 1) };
+            t.next_token(); t.prepare(active_head, 2); publish(t);
+            const ssd_vram_request seed_reqs[2] = { request(1, 2), request(1, 3) };
+            const int32_t seed_routes[2] = { 40, 30 };
+            uint64_t swap_used = 0;
+            const auto planned = t.plan_layer_seeds(seed_reqs, seed_routes, 2, 1, 1, false, 4096, swap_used);
+            require(planned.size() == 2 && planned[0].slot == 2 && planned[1].slot == 3,
+                    "multi-prompt compaction fixture did not place seeds in tail slots");
+            for (const auto & p : planned) t.publish_cold_prefill(size_t(p.slot), seed_reqs[size_t(p.request_index)]);
+            require(t.layers[1].counts[2] > t.layers[1].counts[0] && t.layers[1].counts[3] > t.layers[1].counts[1],
+                    "seeded tail entries did not receive higher prompt heat than active head entries");
+            require(t.release_unused_seeds() == 2 && t.slots[2].preloaded && t.slots[3].preloaded,
+                    "release_unused_seeds did not convert unused tail seeds to preloaded");
+            require(t.compaction(2).empty(),
+                    "preloaded tail entry displaced active decode resident during compaction");
+
+            // Reverse direction: a zero-score RAM-backed active tail directly displaces a high-heat
+            // unique VRAM-only preloaded head entry.
+            vram_slot_table rev(3, {1}, true, 0, true, 64, 0, 92, 32);
+            rev.candidate_saving = 127.0; rev.ram_saving = 127.0; rev.drive_saving = 1346.0;
+            rev.ram_holds = [](void *, int32_t layer, int32_t expert) { return int(layer == 1 && expert == 2); };
+            const int p0 = rev.reserve_preload(request(1, 0));
+            const int p1 = rev.reserve_preload(request(1, 1));
+            require(p0 == 0 && p1 == 1, "reverse preloaded head fixture did not fill slots 0 and 1");
+            rev.publish_cold_prefill(0, request(1, 0));
+            rev.publish_cold_prefill(1, request(1, 1));
+            rev.layers[1].counts[0] = 4.0;
+            rev.layers[1].counts[1] = 4.0;
+            const auto tail_active = request(1, 2);
+            rev.next_token(); rev.prepare(&tail_active, 1);
+            require(rev.admissions[0] == 2, "active tail entry did not take empty slot 2");
+            publish(rev);
+            rev.layers[1].counts[2] = 0.0; // score=0, RAM-backed vs head preloaded score=4.0, VRAM-only
+            const auto moves = rev.compaction(2);
+            require(moves.size() == 1 && moves[0].first == 2 && moves[0].second == 0,
+                    "zero-score RAM-backed active tail did not displace high-heat unique preloaded head");
+            const uint64_t ev_before = rev.evictions;
+            rev.move_entry(moves[0].first, moves[0].second);
+            rev.resize_global(2);
+            require(rev.evictions == ev_before + 1 && !rev.slots[0].preloaded && rev.holds(1, 2) &&
+                    rev.holds(1, 1) && !rev.holds(1, 0),
+                    "active tail rescue over preloaded head updated state or eviction count incorrectly");
+            holds_match(rev, "held differs after active tail displaced preloaded head");
+        }
+
+        // 2. Active tail fills truly empty head slots first, then colder/RAM-backed preloaded head slots,
+        // preserving hotter/unique preloaded head slots when not all preloaded slots are needed.
+        {
+            vram_slot_table t(6, {1}, true, 0, true, 64, 0, 92, 32);
+            t.candidate_saving = 127.0; t.ram_saving = 127.0; t.drive_saving = 1346.0;
+            t.ram_holds = [](void *, int32_t layer, int32_t expert) {
+                return int(layer == 1 && (expert == 1 || expert == 4 || expert == 5));
+            };
+            const ssd_vram_request init[6] = {
+                request(1, 0), request(1, 1), request(1, 2), request(1, 3), request(1, 4), request(1, 5)
+            };
+            t.next_token(); t.prepare(init, 6); publish(t);
+            t.change(t.slots[0], [](vram_slot_table::entry & x) { x = {}; }); // slot 0: truly empty
+            t.slots[1].preloaded = true;                                      // slot 1: cold RAM-backed preloaded
+            t.slots[2].preloaded = true;                                      // slot 2: hot unique preloaded
+            t.layers[1].counts[1] = 1.0;
+            t.layers[1].counts[2] = 4.0;
+            t.layers[1].counts[3] = 3.0; // active head
+            t.layers[1].counts[4] = 2.0; // hotter active tail
+            t.layers[1].counts[5] = 0.0; // zero-score active tail
+            const auto moves = t.compaction(4);
+            require(moves.size() == 2 && moves[0].first == 4 && moves[0].second == 0 &&
+                    moves[1].first == 5 && moves[1].second == 1,
+                    "active tail did not fill empty head first and colder RAM-backed preloaded head second");
+            const uint64_t ev_before = t.evictions;
+            for (const auto & m : moves) t.move_entry(m.first, m.second);
+            t.resize_global(4);
+            require(t.evictions == ev_before + 1 && !t.slots[0].preloaded && !t.slots[1].preloaded &&
+                    t.slots[2].preloaded && !t.slots[3].preloaded &&
+                    t.holds(1, 4) && t.holds(1, 5) && t.holds(1, 2) && t.holds(1, 3) && !t.holds(1, 1),
+                    "active tail compaction did not preserve hotter unique preloaded head and exact eviction count");
+            holds_match(t, "held differs after mixed empty/preloaded/active compaction");
+        }
+
+        // 3. Preloaded tail rescues into empty (including regrown) head slots first, then into
+        // lower-value/RAM-backed preloaded head slots (preserving unique load-preloaded coverage),
+        // and never displaces an active kept resident.
+        {
+            vram_slot_table t(5, {1}, true, 0, true, 64, 0, 92, 32);
+            t.candidate_saving = 127.0; t.ram_saving = 127.0; t.drive_saving = 1346.0;
+            t.ram_holds = [](void *, int32_t layer, int32_t expert) {
+                return int(layer == 1 && (expert == 1 || expert == 2 || expert == 4));
+            };
+            const ssd_vram_request init[5] = {
+                request(1, 0), request(1, 1), request(1, 2), request(1, 3), request(1, 4)
+            };
+            t.next_token(); t.prepare(init, 5); publish(t);
+            t.change(t.slots[0], [](vram_slot_table::entry & x) { x = {}; });
+            t.mark_regrown(0, 1);        // slot 0: empty regrown head slot
+            t.slots[1].preloaded = true; // slot 1: cold RAM-backed preloaded head (val = 63.5)
+            t.slots[3].preloaded = true; // slot 3: hot unique preloaded tail (val = 5384)
+            t.slots[4].preloaded = true; // slot 4: warmer RAM-backed preloaded tail (val = 254 > 63.5)
+            t.layers[1].counts[1] = 0.5;
+            t.layers[1].counts[2] = 0.5; // active head (val = 63.5)
+            t.layers[1].counts[3] = 4.0;
+            t.layers[1].counts[4] = 2.0;
+            const auto moves = t.compaction(3);
+            require(moves.size() == 2 && moves[0].first == 3 && moves[0].second == 0 &&
+                    moves[1].first == 4 && moves[1].second == 1,
+                    "preloaded tail did not fill empty head first and colder preloaded head second without touching active");
+            const uint64_t ev_before = t.evictions;
+            for (const auto & m : moves) t.move_entry(m.first, m.second);
+            t.resize_global(3);
+            require(t.evictions == ev_before + 1 && t.slots[0].valid && t.slots[0].preloaded &&
+                    !t.slots[0].seed && !t.slots[0].regrown && t.slots[1].preloaded && !t.slots[2].preloaded &&
+                    t.holds(1, 3) && t.holds(1, 4) && t.holds(1, 2) && !t.holds(1, 1),
+                    "preloaded rescue did not preserve preloaded flags, clear regrown, or keep active head");
+            holds_match(t, "held differs after preloaded tail rescue");
+
+            // With zero empty kept slots, a unique VRAM-only preloaded tail replaces a redundant
+            // RAM-backed preloaded head (zero SSD loss), while a second hot unique preloaded tail
+            // stops and never displaces an active head resident.
+            vram_slot_table no_empty(4, {1}, true, 0, true, 64, 0, 92, 32);
+            no_empty.candidate_saving = 127.0; no_empty.ram_saving = 127.0; no_empty.drive_saving = 1346.0;
+            no_empty.ram_holds = [](void *, int32_t layer, int32_t expert) {
+                return int(layer == 1 && (expert == 0 || expert == 1));
+            };
+            const ssd_vram_request four[4] = { request(1, 0), request(1, 1), request(1, 2), request(1, 3) };
+            no_empty.next_token(); no_empty.prepare(four, 4); publish(no_empty);
+            no_empty.slots[0].preloaded = true;
+            no_empty.slots[2].preloaded = true;
+            no_empty.slots[3].preloaded = true;
+            no_empty.layers[1].counts[0] = 0.0; // redundant RAM-backed load-preload head
+            no_empty.layers[1].counts[1] = 0.5; // cold RAM-backed active head
+            no_empty.layers[1].counts[2] = 4.0; // hottest unique preloaded tail -> replaces slot 0
+            no_empty.layers[1].counts[3] = 3.0; // second unique preloaded tail -> must NOT replace active slot 1
+            const auto ne_moves = no_empty.compaction(2);
+            require(ne_moves.size() == 1 && ne_moves[0].first == 2 && ne_moves[0].second == 0,
+                    "preloaded tail failed to rescue unique preload over RAM-backed preload or displaced active head");
+        }
+
+        // 4. Current-prompt seeds (including adopt_preloaded() elevations) stay in the active tier.
+        {
+            vram_slot_table t(4, {1}, true, 0, true, 64, 0, 92, 32);
+            t.candidate_saving = 127.0; t.ram_saving = 127.0; t.drive_saving = 1346.0;
+            t.ram_holds = [](void *, int32_t layer, int32_t expert) {
+                return int(layer == 1 && (expert == 1 || expert == 2));
+            };
+            const auto r0 = request(1, 0), r1 = request(1, 1), r2 = request(1, 2), r3 = request(1, 3);
+            require(t.reserve_preload(r0) == 0 && t.reserve_preload(r1) == 1, "seed-tier fixture preloads failed");
+            t.publish_cold_prefill(0, r0);
+            t.publish_cold_prefill(1, r1);
+            require(t.reserve_cold_prefill(r2) == 2, "seed-tier fixture cold seed failed");
+            t.publish_cold_prefill(2, r2);
+            require(t.reserve_preload(r3) == 3, "seed-tier fixture tail preload failed");
+            t.publish_cold_prefill(3, r3);
+            t.adopt_preloaded(&r1, 1); // elevates slot 1 from preloaded (tier 1) to current-prompt seed (tier 2)
+            require(t.slots[1].seed && !t.slots[1].preloaded && t.slots[2].seed && !t.slots[2].preloaded,
+                    "current-prompt seed setup failed");
+            t.layers[1].counts[0] = 4.0; // released preloaded head, unique
+            t.layers[1].counts[1] = 0.5; // adopted current-prompt seed head, RAM-backed
+            t.layers[1].counts[2] = 0.0; // current-prompt seed tail, RAM-backed
+            t.layers[1].counts[3] = 4.0; // released preloaded tail, unique
+            const auto moves = t.compaction(2);
+            require(moves.size() == 1 && moves[0].first == 2 && moves[0].second == 0,
+                    "current-prompt seed did not rescue over preloaded head or was displaced by preloaded tail");
+            t.move_entry(moves[0].first, moves[0].second);
+            t.resize_global(2);
+            require(t.slots[0].seed && !t.slots[0].preloaded && t.slots[1].seed && !t.slots[1].preloaded &&
+                    t.holds(1, 2) && t.holds(1, 1),
+                    "current-prompt seed flags were not preserved through compaction");
+            holds_match(t, "held differs after current-prompt seed compaction");
+        }
+
+        // 5. Unpriced count_decay, LRU (count_decay == false), and mixed size classes.
+        {
+            // Unpriced count_decay (candidate_saving < 0, nonzero residual prefill heat).
+            vram_slot_table u(4, {1}, true, 0, true, 64, 0, 92, 32);
+            const ssd_vram_request four[4] = { request(1, 0), request(1, 1), request(1, 2), request(1, 3) };
+            u.next_token(); u.prepare(four, 4); publish(u);
+            u.slots[1].preloaded = true;
+            u.slots[3].preloaded = true;
+            u.layers[1].counts[0] = 0.5; // active head
+            u.layers[1].counts[1] = 4.0; // preloaded head
+            u.layers[1].counts[2] = 0.2; // active tail
+            u.layers[1].counts[3] = 4.0; // preloaded tail
+            const auto umoves = u.compaction(2);
+            require(umoves.size() == 1 && umoves[0].first == 2 && umoves[0].second == 1,
+                    "unpriced count_decay compaction failed to rank preloaded below active");
+
+            // LRU (count_decay == false) with ram_holds tie-break: unique preloaded tail replaces
+            // RAM-backed preloaded head, never displaces RAM-backed active head, and active tail
+            // rescues over unique preloaded head.
+            vram_slot_table lru(4, {1}, false, 0, true, 2, 0, 92, 32);
+            lru.ram_holds = [](void *, int32_t layer, int32_t expert) {
+                return int(layer == 1 && (expert == 0 || expert == 1));
+            };
+            const ssd_vram_request lru_init[4] = { request(1, 0), request(1, 1), request(1, 2), request(1, 3) };
+            lru.next_token(); lru.prepare(lru_init, 4); publish(lru);
+            lru.slots[1].preloaded = true; // RAM-backed preloaded head
+            lru.slots[2].preloaded = true; // unique VRAM-only preloaded tail (older touch)
+            lru.slots[3].preloaded = true; // unique VRAM-only preloaded tail (newer touch)
+            const auto lru_moves = lru.compaction(2);
+            require(lru_moves.size() == 1 && lru_moves[0].first == 3 && lru_moves[0].second == 1,
+                    "LRU compaction did not rescue unique preload over RAM-backed preload or displaced active head");
+
+            vram_slot_table lru_rescue(2, {1}, false, 0, true, 2, 0, 92, 32);
+            lru_rescue.ram_holds = [](void *, int32_t layer, int32_t expert) { return int(layer == 1 && expert == 1); };
+            const ssd_vram_request pair[2] = { request(1, 0), request(1, 1) };
+            lru_rescue.next_token(); lru_rescue.prepare(pair, 2); publish(lru_rescue);
+            lru_rescue.slots[0].preloaded = true; // unique VRAM-only preloaded head
+            const auto lmoves = lru_rescue.compaction(1);
+            require(lmoves.size() == 1 && lmoves[0].first == 1 && lmoves[0].second == 0,
+                    "LRU compaction failed to rescue RAM-backed active tail over unique preloaded head");
+
+            // Mixed size classes: class-1 preloaded tail must not move into class-0 empty head or
+            // displace class-1 active head.
+            const std::vector<uint8_t> per_layer = { 0, 0, 1 };
+            vram_slot_table mc(4, {1, 2}, true, 0, true, 64, 1, 92, 8);
+            mc.set_classes(per_layer); // classes: [0, 1, 0, 1]
+            require(mc.slot_class(0) == 0 && mc.slot_class(1) == 1 &&
+                    mc.slot_class(2) == 0 && mc.slot_class(3) == 1,
+                    "mixed-class compaction fixture classes unexpected");
+            const auto l2_active = request(2, 0);
+            mc.next_token(); mc.prepare(&l2_active, 1); publish(mc); // active class-1 in slot 1
+            const int l2_pre = mc.reserve_preload(request(2, 1));    // preloaded class-1 in slot 3
+            require(l2_pre == 3, "mixed-class fixture did not place class-1 preload in slot 3");
+            mc.publish_cold_prefill(3, request(2, 1));
+            mc.layers[2].counts[0] = 0.5;
+            mc.layers[2].counts[1] = 4.0;
+            require(mc.compaction(2).empty(),
+                    "mixed-class preloaded tail crossed into another class's empty slot or displaced active head");
+        }
+    }
     std::printf("VRAM_GLOBAL_POOL_PASS assertions=%d\n",checks);return 0;
 } catch(const std::exception & e) { std::fprintf(stderr,"VRAM_GLOBAL_POOL_FAIL: %s\n",e.what());return 1; } }
