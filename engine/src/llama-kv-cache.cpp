@@ -782,7 +782,7 @@ llama_kv_cache::llama_kv_cache(
         init_rollback.arm(this, layers.size());
 
         if (!alloc_initial_spilled_layers(n_cells, any_init_q8, &init_rollback.accounted)) {
-            throw std::runtime_error("failed to allocate buffer for kv cache");
+            throw llama_memory_alloc_error("failed to allocate buffer for kv cache");
         }
     } else {
         for (size_t i = 0; i < layers.size(); ++i) {
@@ -794,14 +794,14 @@ llama_kv_cache::llama_kv_cache(
                 }
                 if (use_realloc) {
                     if (!alloc_tensor(*store, nullptr, n_cells)) {
-                        throw std::runtime_error("failed to allocate buffer for kv cache");
+                        throw llama_memory_alloc_error("failed to allocate buffer for kv cache");
                     }
                     store->realloc_backed = true;
                     // zeroed, which avoids NaNs in the cells graphs read before they are written
                     ggml_backend_buffer_clear(store->buf.get(), 0);
                 } else {
                     if (!alloc_tensor(*store) || (grows && !commit_cells(*store, 0, n_cells))) {
-                        throw std::runtime_error("failed to allocate buffer for kv cache");
+                        throw llama_memory_alloc_error("failed to allocate buffer for kv cache");
                     }
                     if (!grows && !hparams.no_alloc) {
                         // zeroed, which avoids NaNs in the cells graphs read before they are written
@@ -978,12 +978,12 @@ void llama_kv_cache::ensure_attn_rot(bool want_k, bool want_v) {
             attn_rot = alloc_rot_store(ggml_backend_cpu_buffer_type());
         }
         if (!attn_rot.buf) {
-            throw std::runtime_error("failed to allocate buffer for attention rotation");
+            throw llama_memory_alloc_error("failed to allocate buffer for attention rotation");
         }
     } else {
         attn_rot = alloc_rot_store(ggml_backend_cpu_buffer_type());
         if (!attn_rot.buf) {
-            throw std::runtime_error("failed to allocate buffer for attention rotation");
+            throw llama_memory_alloc_error("failed to allocate buffer for attention rotation");
         }
         for (ggml_backend_buffer_type_t buft : unique_bufts) {
             if (buft == ggml_backend_cpu_buffer_type()) {
@@ -7970,6 +7970,9 @@ struct args_set_input_kq_mask {
     int64_t n_kv;
     int64_t n_stream;
     int64_t n_tps;
+
+    // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
+    bool block_uniform = false;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -7994,10 +7997,15 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
     std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
 
+    // first token of each sequence, used when the mask rows are shared within a sequence
+    uint32_t seq_first[LLAMA_MAX_SEQ];
+    std::fill(seq_first, seq_first + LLAMA_MAX_SEQ, ubatch->n_tokens);
+
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
         const llama_seq_id seq_id = ubatch->seq_id[i][0];
 
         seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+        seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
     }
 
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -8012,12 +8020,15 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
 
             const auto & cells = v_cells.at(seq_to_stream[seq_id]);
 
+            // shared mask rows: every query of the sequence uses the row of its first token
+            const uint32_t iq = args.block_uniform ? seq_first[seq_id] : i;
+
                   llama_pos p0 = -1;
-            const llama_pos p1 = ubatch->pos[i];
+            const llama_pos p1 = ubatch->pos[iq];
 
             // for M-RoPE
-            const llama_pos p1_x = is_2d ? ubatch->pos[i + ubatch->n_tokens*2] : 0;
-            const llama_pos p1_y = is_2d ? ubatch->pos[i + ubatch->n_tokens]   : 0;
+            const llama_pos p1_x = is_2d ? ubatch->pos[iq + ubatch->n_tokens*2] : 0;
+            const llama_pos p1_y = is_2d ? ubatch->pos[iq + ubatch->n_tokens]   : 0;
 
             const uint64_t idst = n_kv*i;
 
@@ -8268,10 +8279,20 @@ static void set_input_kq_mask_range(const args_set_input_kq_mask & args, int32_t
     const int64_t n_tps    = args.n_tps;
     const bool    is_2d    = args.ubatch->is_pos_2d();
 
+    uint32_t seq_first[LLAMA_MAX_SEQ];
+    if (args.block_uniform) {
+        std::fill(seq_first, seq_first + LLAMA_MAX_SEQ, args.ubatch->n_tokens);
+        for (uint32_t i = 0; i < args.ubatch->n_tokens; ++i) {
+            const llama_seq_id seq_id = args.ubatch->seq_id[i][0];
+            seq_first[seq_id] = std::min(seq_first[seq_id], i);
+        }
+    }
+
     for (int64_t s = 0; s < n_stream; ++s) {
         for (int64_t ii = 0; ii < n_tps; ++ii) {
-            const uint32_t i = (uint32_t) (s * n_tps + ii);
-            const auto [lo, hi] = compute_kq_mask_token_range(args, i, causal_attn, is_2d);
+            const uint32_t i  = (uint32_t) (s * n_tps + ii);
+            const uint32_t iq = args.block_uniform ? seq_first[args.ubatch->seq_id[i][0]] : i;
+            const auto [lo, hi] = compute_kq_mask_token_range(args, iq, causal_attn, is_2d);
             int32_t * dst_row = data + (s * n_tps + ii) * 2;
             dst_row[0] = lo;
             dst_row[1] = hi;
@@ -8390,9 +8411,9 @@ bool llama_kv_cache::can_use_range_kq_mask(const llama_ubatch & ubatch, uint32_t
     return true;
 }
 
-void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, int64_t n_kv_override) const {
+void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, int64_t n_kv_override, bool block_uniform) const {
     if (kv_shared) {
-        kv_shared->set_input_kq_mask(dst, ubatch, causal_attn, n_kv_override);
+        kv_shared->set_input_kq_mask(dst, ubatch, causal_attn, n_kv_override, block_uniform);
         return;
     }
     const uint32_t n_tokens = ubatch->n_tokens;
@@ -8421,6 +8442,7 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
         /*.n_kv             =*/ n_kv,
         /*.n_stream         =*/ n_stream,
         /*.n_tps            =*/ n_tps,
+        /*.block_uniform    =*/ block_uniform,
     };
 
     if (is_range) {
@@ -10231,8 +10253,8 @@ void llama_kv_cache_context::set_input_kq_visible(ggml_tensor * dst, const llama
     kv->set_input_kq_visible(dst, ubatch, causal_attn, n_kv);
 }
 
-void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
-    kv->set_input_kq_mask(dst, ubatch, causal_attn, n_kv);
+void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, bool block_uniform) const {
+    kv->set_input_kq_mask(dst, ubatch, causal_attn, n_kv, block_uniform);
 }
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {

@@ -10,6 +10,7 @@
 #include "place/layer-plan.h"
 #include "platform/memory.h"
 #include "platform/threads.h"
+#include "../../ggml-backend-impl.h"
 #include "../../ggml-impl.h"
 
 #include <algorithm>
@@ -626,6 +627,7 @@ struct batch_fit {
 struct lane {
     using import_fn = ggml_backend_buffer_t (*)(ggml_backend_dev_t, void *, size_t, size_t);
     using weight_align_fn = size_t (*)(ggml_backend_dev_t, enum ggml_type);
+    using pool_hold_fn = void (*)(ggml_backend_t, bool);
     ggml_backend_dev_t device = nullptr;
     ggml_backend_t backend = nullptr;
     ssd::host::context_client * host = nullptr;
@@ -636,6 +638,7 @@ struct lane {
     double elapsed_us(double start) const { return now_us() - start; }
     import_fn import_no_res = nullptr;
     weight_align_fn weight_align = nullptr;
+    pool_hold_fn pool_hold = nullptr;
     bool decode_host_enabled = false;
     size_t tensor_alignment = 1;
     std::mutex imports_mutex;
@@ -967,10 +970,101 @@ struct lane {
             }
         }
     }
+    bool reserve_backend_graph(ggml_cgraph * graph) {
+        if (!backend || !backend->iface.graph_reserve || !graph) { return true; }
+        return backend->iface.graph_reserve(backend, &graph, 1);
+    }
+    void release_backend_scratch() {
+        if (!backend || !backend->iface.graph_reserve) { return; }
+        if (pool_hold) { pool_hold(backend, false); }
+        ggml_cgraph * empty = nullptr;
+        (void) backend->iface.graph_reserve(backend, &empty, 0);
+        if (pool_hold) { pool_hold(backend, true); }
+    }
+    // Pre-reserve the backend's internal scratch buffers (e.g. Vulkan prealloc_x/y/split_k/add_rms_partials)
+    // across all usable declared formats and reachable routed row counts in [1, max_rows] (small-row matvec,
+    // mul_mm workgroup-N tile boundaries where split-K can peak strictly below max_rows, and unsliced cutoffs)
+    // so scratch OOM falls back cleanly to the CPU instead of aborting inside graph_compute.
+    bool reserve_backend_formats(int max_rows) {
+        if (!backend || !backend->iface.graph_reserve || max_rows <= 0) { return true; }
+        size_t usable_count = 0;
+        for (const auto & fmt : formats) {
+            if (fmt.usable) { ++usable_count; }
+        }
+        if (usable_count == 0) { return true; }
+        std::vector<int> row_counts;
+        row_counts.reserve(64);
+        row_counts.push_back(1);
+        if (max_rows > 1) {
+            row_counts.push_back(std::min(max_rows, 8));
+        }
+        const int dense_cap = std::min(max_rows, 4096);
+        for (int r = 32; r <= dense_cap; r += 32) {
+            row_counts.push_back(r);
+        }
+        if (max_rows >= 255) {
+            row_counts.push_back(255);
+        }
+        for (int r = 4096 + 128; r < max_rows; r += 128) {
+            row_counts.push_back(r);
+        }
+        if (ggml_backend_reg_t reg = device ? ggml_backend_dev_backend_reg(device) : nullptr) {
+            using max_flops_fn = uint64_t (*)(ggml_backend_t);
+            if (auto get_flops = reinterpret_cast<max_flops_fn>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_max_flops_per_submit"))) {
+                const uint64_t max_flops = get_flops(backend);
+                auto add_slice_cutoff = [&](uint64_t k, uint64_t m) {
+                    if (max_flops == 0 || k == 0 || m == 0) { return; }
+                    const uint64_t cut = max_flops / (k * m);
+                    if (cut >= 256 && cut < uint64_t(max_rows)) {
+                        row_counts.push_back(int(cut));
+                    }
+                };
+                add_slice_cutoff(uint64_t(latent), uint64_t(hidden));
+                add_slice_cutoff(uint64_t(hidden), uint64_t(latent));
+            }
+        }
+        row_counts.push_back(max_rows);
+        std::sort(row_counts.begin(), row_counts.end());
+        row_counts.erase(std::unique(row_counts.begin(), row_counts.end()), row_counts.end());
+
+        const size_t combos = usable_count * row_counts.size();
+        const size_t nodes = combos * 12 + 16;
+        const size_t mem_bytes = ggml_tensor_overhead() * nodes + ggml_graph_overhead_custom(nodes, false);
+        ggml_init_params params{ mem_bytes, nullptr, true };
+        ggml_context * ctx = ggml_init(params);
+        if (!ctx) { return false; }
+        struct ctx_free { ggml_context * c; ~ctx_free() { ggml_free(c); } } owner{ ctx };
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx, nodes, false);
+        for (const auto & fmt : formats) {
+            if (!fmt.usable) { continue; }
+            const bool gated = fmt.gate != GGML_TYPE_COUNT;
+            for (int rows : row_counts) {
+                ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, rows);
+                ggml_tensor * up = ggml_new_tensor_2d(ctx, fmt.up, latent, hidden);
+                ggml_tensor * u = ggml_mul_mat(ctx, up, x);
+                if (fmt.up == GGML_TYPE_NVFP4) { ggml_mul_mat_set_prec(u, GGML_PREC_F32); }
+                ggml_build_forward_expand(graph, u);
+                if (gated) {
+                    ggml_tensor * gate = ggml_new_tensor_2d(ctx, fmt.gate, latent, hidden);
+                    ggml_tensor * g = ggml_mul_mat(ctx, gate, x);
+                    if (fmt.gate == GGML_TYPE_NVFP4) { ggml_mul_mat_set_prec(g, GGML_PREC_F32); }
+                    ggml_build_forward_expand(graph, g);
+                }
+                ggml_tensor * act = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, rows);
+                ggml_tensor * down = ggml_new_tensor_2d(ctx, fmt.down, hidden, latent);
+                ggml_tensor * d = ggml_mul_mat(ctx, down, act);
+                if (fmt.down == GGML_TYPE_NVFP4) { ggml_mul_mat_set_prec(d, GGML_PREC_F32); }
+                ggml_build_forward_expand(graph, d);
+            }
+        }
+        return reserve_backend_graph(graph);
+    }
     void release_work() {
         work_slots[0].release(host);
         work_slots[1].release(host);
         pass_shared.release(host);
+        release_backend_scratch();
         pass_ready = false;
         pass_tokens = 0;
         decode_work_ready = false;
@@ -980,7 +1074,7 @@ struct lane {
         return ggml_row_size(up, latent) * hidden + gate_bytes + ggml_row_size(down, hidden) * latent;
     }
     size_t expert_bias_bytes() const { return (size_t(2) * size_t(hidden) + size_t(latent)) * sizeof(float); }
-    size_t row_bytes() const { return (size_t(2) * latent + size_t(4) * hidden) * sizeof(float) + sizeof(int32_t); }
+    size_t row_bytes() const { return (size_t(2) * latent + size_t(4) * hidden) * sizeof(float) + sizeof(int32_t) + sizeof(float); }
     size_t prefill_slot_rows(int rows) const {
         const size_t r = size_t(std::max(1, rows));
         return std::max(r, std::min(r * 2, prefill_row_cap_max));
@@ -1040,6 +1134,11 @@ struct lane {
                     throw;
                 }
             }
+            if (!reserve_backend_formats(rows)) {
+                work_slots[0].release(host);
+                release_backend_scratch();
+                throw std::runtime_error("backend decode graph scratch reservation failed");
+            }
             decode_work_ready = true;
         } catch (const std::exception & e) {
             GGML_LOG_INFO("[graph_lane] decode stays on the CPU: %s\n", e.what());
@@ -1079,9 +1178,11 @@ struct lane {
                 work_slots[0].release(host);
                 work_slots[1].release(host);
                 pass_shared.release(host);
+                release_backend_scratch();
             } else {
                 if (work_slots[1].bytes > target_slot) { work_slots[1].release(host); }
                 if (pass_shared.bytes > shared_needed) { pass_shared.release(host); }
+                if (pass_tokens > tokens) { release_backend_scratch(); }
             }
         }
 
@@ -1101,6 +1202,10 @@ struct lane {
                         throw;
                     }
                 }
+            }
+            if (!reserve_backend_formats(tokens)) {
+                release_work();
+                throw std::runtime_error("backend graph scratch reservation failed");
             }
             pass_ready = true;
             pass_tokens = tokens;
@@ -1349,8 +1454,14 @@ struct lane {
         const bool in_place = readable(data, ggml_nbytes(tensor), tensor->type, range);
         place_weights_resolved(tensor, data, in_place, range, scratch, slot);
     }
+    struct prefill_item {
+        size_t index = 0;
+        size_t row_offset = 0;
+        size_t row_count = 0;
+        bool last_chunk = true;
+    };
     struct prefill_batch {
-        std::vector<size_t> indices;
+        std::vector<prefill_item> items;
         uint64_t rows = 0;
         int slot_idx = 0;
         bool has_ssd = false;
@@ -1364,9 +1475,10 @@ struct lane {
         double prep_us = 0.0;
         double overlapped_cpu_us = 0.0;
     };
-    void release_prefill_credits(const std::vector<size_t> & indices) const {
-        for (size_t idx : indices) {
-            const lane_expert & done = experts[idx];
+    void release_prefill_credits(const std::vector<prefill_item> & items) const {
+        for (const prefill_item & item : items) {
+            if (!item.last_chunk) { continue; }
+            const lane_expert & done = experts[item.index];
             if (done.stage) { done.stage(done.stage_context, done.request, 1); }
         }
     }
@@ -1389,7 +1501,7 @@ struct lane {
     void build_prefill_batch(prefill_batch & out, bool use_gpu_gather, bool use_gpu_post_norm, size_t norm_offset) {
         const auto start = now_us();
         const work_slot & slot = work_slots[out.slot_idx];
-        const size_t count = out.indices.size();
+        const size_t count = out.items.size();
         const size_t nodes = count * tensors_per_expert + 4;
         ggml_init_params params{ggml_tensor_overhead() * nodes + ggml_graph_overhead_custom(nodes, false), nullptr, true};
         ggml_context * ctx = ggml_init(params);
@@ -1428,8 +1540,11 @@ struct lane {
         const bool weight_before = activation.weight_before_ffn != 0;
         bool has_down_post = false;
         for (size_t i = 0; i < count; ++i) {
-            const lane_expert & expert = experts[out.indices[i]];
-            const size_t nrows = expert.rows.size();
+            const prefill_item & item = out.items[i];
+            const lane_expert & expert = experts[item.index];
+            const int32_t * item_rows = expert.rows.data() + item.row_offset;
+            const float * item_weights = expert.weights.data() + item.row_offset;
+            const size_t nrows = item.row_count;
             rows += nrows;
             ggml_tensor * up = ggml_new_tensor_2d(ctx, up_type, latent, hidden);
             ggml_tensor * down = ggml_new_tensor_2d(ctx, down_type, hidden, latent);
@@ -1437,8 +1552,8 @@ struct lane {
             place_weights(down, expert.role[2], scratch, slot);
             if (use_gpu_gather) {
                 const bool all_tokens = nrows == size_t(ntokens) && (!weight_before || (nrows > 0 &&
-                    expert.rows.front() == 0 && expert.rows.back() == ntokens - 1 &&
-                    std::adjacent_find(expert.rows.begin(), expert.rows.end()) == expert.rows.end()));
+                    item_rows[0] == 0 && item_rows[nrows - 1] == ntokens - 1 &&
+                    std::adjacent_find(item_rows, item_rows + nrows) == item_rows + nrows));
                 if (all_tokens) {
                     inputs[i] = layer_input;
                 } else {
@@ -1460,7 +1575,7 @@ struct lane {
                 if (ggml_tallocr_alloc(&scratch, pre_w) != GGML_STATUS_SUCCESS) {
                     throw std::runtime_error("the GPU lane's working memory is too small");
                 }
-                std::memcpy(slot.host_of(pre_w), expert.weights.data(), nrows * sizeof(float));
+                std::memcpy(slot.host_of(pre_w), item_weights, nrows * sizeof(float));
             }
             ups[i] = ggml_mul_mat(ctx, up, inputs[i]);
             if (up_type == GGML_TYPE_NVFP4) { ggml_mul_mat_set_prec(ups[i], GGML_PREC_F32); }
@@ -1539,15 +1654,18 @@ struct lane {
         if (use_gpu_gather) {
             for (size_t i = 0; i < count; ++i) {
                 if (!idxs[i]) { continue; }
-                const auto & r = experts[out.indices[i]].rows;
-                std::memcpy(slot.host_of(idxs[i]), r.data(), r.size() * sizeof(int32_t));
+                const prefill_item & item = out.items[i];
+                const int32_t * r = experts[item.index].rows.data() + item.row_offset;
+                std::memcpy(slot.host_of(idxs[i]), r, item.row_count * sizeof(int32_t));
             }
         } else {
             const size_t row_size = size_t(latent) * sizeof(float);
             for (size_t i = 0; i < count; ++i) {
+                const prefill_item & item = out.items[i];
+                const int32_t * r = experts[item.index].rows.data() + item.row_offset;
                 char * to = slot.host_of(inputs[i]);
-                for (int32_t token : experts[out.indices[i]].rows) {
-                    std::memcpy(to, input + size_t(token) * input_stride, row_size);
+                for (size_t row = 0; row < item.row_count; ++row) {
+                    std::memcpy(to, input + size_t(r[row]) * input_stride, row_size);
                     to += row_size;
                 }
             }
@@ -1618,15 +1736,20 @@ struct lane {
     }
     void accumulate_batch(const prefill_batch & b, bool do_cpu_post_norm, bool overlapped) {
         const work_slot & slot = work_slots[b.slot_idx];
-        const size_t count = b.indices.size();
+        const size_t count = b.items.size();
         if (count == 0) { return; }
         const bool weight_before = activation.weight_before_ffn != 0;
         if (ssd_vram_activation_is_ungated(activation.kind)) {
             for (size_t i = 0; i < count; ++i) {
-                const lane_expert & expert = experts[b.indices[i]];
+                const prefill_item & item = b.items[i];
+                const lane_expert & expert = experts[item.index];
                 float * from = reinterpret_cast<float *>(slot.host_of(b.outputs[i]));
                 size_t extra = 0;
-                for (size_t row = 0; row < expert.rows.size(); ++row, from += latent) {
+                while (extra < expert.extra_weights.size() && expert.extra_weights[extra].first < item.row_offset) {
+                    ++extra;
+                }
+                for (size_t r = 0; r < item.row_count; ++r, from += latent) {
+                    const size_t row = item.row_offset + r;
                     if (!expert.norm.empty()) {
                         double sum = 0;
                         for (int c = 0; c < latent; ++c) { sum += double(from[c] * from[c]); }
@@ -1658,11 +1781,13 @@ struct lane {
         bool has_dup_rows = false;
         for (size_t i = 0; i < count; ++i) {
             bases[i] = reinterpret_cast<float *>(slot.host_of(b.outputs[i]));
-            const auto & r = experts[b.indices[i]].rows;
-            if (!r.empty()) {
-                min_tok = std::min(min_tok, int(r.front()));
-                max_tok = std::max(max_tok, int(r.back()));
-                if (weight_before && !has_dup_rows && std::adjacent_find(r.begin(), r.end()) != r.end()) {
+            const prefill_item & item = b.items[i];
+            if (item.row_count > 0) {
+                const int32_t * r = experts[item.index].rows.data() + item.row_offset;
+                min_tok = std::min(min_tok, int(r[0]));
+                max_tok = std::max(max_tok, int(r[item.row_count - 1]));
+                if (weight_before && !has_dup_rows &&
+                        std::adjacent_find(r, r + item.row_count) != r + item.row_count) {
                     has_dup_rows = true;
                 }
             }
@@ -1670,10 +1795,11 @@ struct lane {
         if (max_tok < min_tok) { return; }
         if (has_dup_rows) {
             for (size_t i = 0; i < count; ++i) {
-                const lane_expert & expert = experts[b.indices[i]];
+                const prefill_item & item = b.items[i];
+                const int32_t * r = experts[item.index].rows.data() + item.row_offset;
                 float * from = bases[i];
-                for (size_t row = 0; row < expert.rows.size(); ++row, from += latent) {
-                    accumulate_row(from, expert.rows[row], 1.0f, false);
+                for (size_t row = 0; row < item.row_count; ++row, from += latent) {
+                    accumulate_row(from, r[row], 1.0f, false);
                 }
             }
             return;
@@ -1687,10 +1813,13 @@ struct lane {
 
         if (pool.max_threads() <= 1 || n_chunks < 2 || total_floats < min_floats) {
             if (count == 1) {
-                const lane_expert & expert = experts[b.indices[0]];
+                const prefill_item & item = b.items[0];
+                const lane_expert & expert = experts[item.index];
+                const int32_t * r = expert.rows.data() + item.row_offset;
+                const float * w = expert.weights.data() + item.row_offset;
                 float * from = bases[0];
-                for (size_t row = 0; row < expert.rows.size(); ++row, from += latent) {
-                    accumulate_row(from, expert.rows[row], weight_before ? 1.0f : expert.weights[row], do_cpu_post_norm);
+                for (size_t row = 0; row < item.row_count; ++row, from += latent) {
+                    accumulate_row(from, r[row], weight_before ? 1.0f : w[row], do_cpu_post_norm);
                 }
                 return;
             }
@@ -1703,16 +1832,19 @@ struct lane {
                 const int c_hi = std::min(ntokens, c_lo + accum_token_chunk);
                 int dt_lo = accum_token_chunk, dt_hi = -1;
                 for (size_t i = 0; i < count; ++i) {
-                    const lane_expert & expert = experts[b.indices[i]];
+                    const prefill_item & item = b.items[i];
+                    const lane_expert & expert = experts[item.index];
+                    const int32_t * r = expert.rows.data() + item.row_offset;
+                    const float * w = expert.weights.data() + item.row_offset;
                     size_t & row = cursor[i];
-                    const size_t n = expert.rows.size();
-                    while (row < n && expert.rows[row] < c_hi) {
-                        const int dt = expert.rows[row] - c_lo;
+                    const size_t n = item.row_count;
+                    while (row < n && r[row] < c_hi) {
+                        const int dt = r[row] - c_lo;
                         const uint8_t k = hit_cnt[dt];
                         if (dt < dt_lo) { dt_lo = dt; }
                         if (dt > dt_hi) { dt_hi = dt; }
                         hit_src[dt][k] = bases[i] + row * size_t(latent);
-                        hit_w[dt][k] = weight_before ? 1.0f : expert.weights[row];
+                        hit_w[dt][k] = weight_before ? 1.0f : w[row];
                         hit_cnt[dt] = uint8_t(k + 1);
                         ++row;
                     }
@@ -1740,31 +1872,35 @@ struct lane {
                 const int c_lo = chunk * accum_token_chunk;
                 const int c_hi = std::min(ntokens, c_lo + accum_token_chunk);
                 if (count == 1) {
-                    const lane_expert & expert = experts[b.indices[0]];
-                    const auto & rows = expert.rows;
-                    if (rows.empty() || rows.back() < c_lo || rows.front() >= c_hi) { continue; }
-                    size_t row = size_t(std::lower_bound(rows.begin(), rows.end(), c_lo) - rows.begin());
-                    const size_t n = rows.size();
-                    while (row < n && rows[row] < c_hi) {
-                        accumulate_row(bases[0] + row * size_t(latent), rows[row], weight_before ? 1.0f : expert.weights[row], do_cpu_post_norm);
+                    const prefill_item & item = b.items[0];
+                    const lane_expert & expert = experts[item.index];
+                    const int32_t * r = expert.rows.data() + item.row_offset;
+                    const float * w = expert.weights.data() + item.row_offset;
+                    const size_t n = item.row_count;
+                    if (n == 0 || r[n - 1] < c_lo || r[0] >= c_hi) { continue; }
+                    size_t row = size_t(std::lower_bound(r, r + n, c_lo) - r);
+                    while (row < n && r[row] < c_hi) {
+                        accumulate_row(bases[0] + row * size_t(latent), r[row], weight_before ? 1.0f : w[row], do_cpu_post_norm);
                         ++row;
                     }
                     continue;
                 }
                 int dt_lo = accum_token_chunk, dt_hi = -1;
                 for (size_t i = 0; i < count; ++i) {
-                    const lane_expert & expert = experts[b.indices[i]];
-                    const auto & rows = expert.rows;
-                    if (rows.empty() || rows.back() < c_lo || rows.front() >= c_hi) { continue; }
-                    size_t row = size_t(std::lower_bound(rows.begin(), rows.end(), c_lo) - rows.begin());
-                    const size_t n = rows.size();
-                    while (row < n && rows[row] < c_hi) {
-                        const int dt = rows[row] - c_lo;
+                    const prefill_item & item = b.items[i];
+                    const lane_expert & expert = experts[item.index];
+                    const int32_t * r = expert.rows.data() + item.row_offset;
+                    const float * w = expert.weights.data() + item.row_offset;
+                    const size_t n = item.row_count;
+                    if (n == 0 || r[n - 1] < c_lo || r[0] >= c_hi) { continue; }
+                    size_t row = size_t(std::lower_bound(r, r + n, c_lo) - r);
+                    while (row < n && r[row] < c_hi) {
+                        const int dt = r[row] - c_lo;
                         const uint8_t k = hit_cnt[dt];
                         if (dt < dt_lo) { dt_lo = dt; }
                         if (dt > dt_hi) { dt_hi = dt; }
                         hit_src[dt][k] = bases[i] + row * size_t(latent);
-                        hit_w[dt][k] = weight_before ? 1.0f : expert.weights[row];
+                        hit_w[dt][k] = weight_before ? 1.0f : w[row];
                         hit_cnt[dt] = uint8_t(k + 1);
                         ++row;
                     }
@@ -1793,18 +1929,20 @@ struct lane {
         // Pipeline compilation belongs to request time, not the steady per-route fit. The cached format's
         // dimensions, activation and row-dispatch bucket each omit their first successful graph only.
         auto & known = formats[size_t(current_format)];
-        const size_t count = b.indices.size();
+        const size_t count = b.items.size();
         size_t new_shapes = 0;
+        size_t logical_experts = 0;
         for (size_t i = 0; i < count; ++i) {
             // The graph succeeded; failed reads/graphs never mark a shape warm.
             new_shapes += known.warmed.emplace(
-                activation.kind, prefill_shape_bucket(experts[b.indices[i]].rows.size())).second;
+                activation.kind, prefill_shape_bucket(b.items[i].row_count)).second;
+            if (b.items[i].last_chunk) { ++logical_experts; }
         }
         if (!new_shapes) {
             fallback_fit.add(double(count), double(b.rows), compute_us);
             if (clean_gpu_sample) { fit.add(double(count), double(b.rows), compute_us); }
             for (size_t i = 0; i < count; ++i) {
-                const double r = double(experts[b.indices[i]].rows.size());
+                const double r = double(b.items[i].row_count);
                 stats.host_fit_experts += 1; stats.host_fit_routes += r; stats.host_fit_routes_sq += r * r;
             }
         } else {
@@ -1815,9 +1953,9 @@ struct lane {
                 ggml_type_name(down_type), latent, hidden, activation.kind, new_shapes, count,
                 (unsigned long long) b.rows, compute_us);
         }
-        stats.ssd_transient_experts += count;
+        stats.ssd_transient_experts += logical_experts;
         stats.ssd_transient_routes += b.rows;
-        total_experts += count;
+        total_experts += logical_experts;
         total_routes += b.rows;
         ++prefill_batches;
         if (b.used_get_rows) { ++prefill_get_rows_batches; }
@@ -2025,7 +2163,7 @@ struct lane {
         }
         const double build_us = elapsed_us(batch_start);
         const auto compute_start = now_us();
-        if (ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
+        if (!reserve_backend_graph(graph) || ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("the GPU lane's decode graph failed");
         }
         const double submit_us = elapsed_us(compute_start);
@@ -2185,12 +2323,17 @@ struct lane {
         }
 
         const bool double_buf = work_slots[1].buffer != nullptr && work_slots[1].bytes >= min_prefill_slot_bytes(ntokens);
-        size_t ssd_pos = 0, ram_pos = 0;
+        // Bound every dispatched matmul chunk to the admitted pass token count so duplicate routes
+        // retained under weight_before_ffn never exceed the shapes reserved in reserve_pass() or
+        // the guaranteed min_prefill_slot_bytes(ntokens) working slot.
+        const size_t max_chunk_rows = size_t(std::max(1, pass_tokens > 0 ? std::min(ntokens, pass_tokens) : ntokens));
+        size_t ssd_pos = 0, ssd_row_offset = 0;
+        size_t ram_pos = 0, ram_row_offset = 0;
 
-        auto expert_need = [&](const lane_expert & ex) {
-            const size_t r = ex.rows.size();
-            const size_t in_b = (use_gpu_gather && r == size_t(ntokens)) ? 0 : r * row_size;
-            const size_t idx_b = (use_gpu_gather && r < size_t(ntokens)) ? r * sizeof(int32_t) : 0;
+        auto expert_need = [&](const lane_expert & ex, size_t r) {
+            const bool all_tokens = use_gpu_gather && r == size_t(ntokens) && !activation.weight_before_ffn;
+            const size_t in_b = all_tokens ? 0 : r * row_size;
+            const size_t idx_b = (use_gpu_gather && !all_tokens) ? r * sizeof(int32_t) : 0;
             const size_t act_out_b = r * (size_t(latent) + size_t(4) * size_t(hidden)) * sizeof(float);
             const size_t copy_b = failure.empty() ? expert_copy_bytes(ex, role_nbytes) : 0;
             const size_t bias_b = (ex.up_bias.size() + ex.gate_bias.size() + ex.down_bias.size()) * sizeof(float);
@@ -2199,6 +2342,11 @@ struct lane {
         };
 
         auto drain_remaining_ssd = [&]() {
+            if (ssd_pos < ssd_order.size() && ssd_row_offset > 0) {
+                const lane_expert & ex = experts[ssd_order[ssd_pos++]];
+                ex.stage(ex.stage_context, ex.request, 1);
+                ssd_row_offset = 0;
+            }
             while (ssd_pos < ssd_order.size()) {
                 const lane_expert & ex = experts[ssd_order[ssd_pos++]];
                 const auto wait_start = now_us();
@@ -2207,6 +2355,7 @@ struct lane {
                 if (ready) { ex.stage(ex.stage_context, ex.request, 1); }
             }
             ram_pos = ram_order.size();
+            ram_row_offset = 0;
         };
 
         auto prepare_next = [&](int slot_idx, bool allow_blocking) -> prefill_batch {
@@ -2218,91 +2367,126 @@ struct lane {
                     drain_remaining_ssd();
                     return b;
                 }
-                b.indices.clear();
+                b.items.clear();
                 b.has_ssd = false;
                 size_t used_bytes = 0;
                 size_t batch_rows = 0;
 
                 // Priority 1: drain all currently-ready SSD experts immediately so ring credits return fast.
-                while (ssd_pos < ssd_order.size() && b.indices.size() < batch_experts &&
-                        b.indices.size() < max_prefill_experts) {
+                while (ssd_pos < ssd_order.size() && b.items.size() < batch_experts &&
+                        b.items.size() < max_prefill_experts) {
                     const size_t idx = ssd_order[ssd_pos];
                     const lane_expert & ex = experts[idx];
-                    if (!ex.stage(ex.stage_context, ex.request, 2)) { break; }
-                    if (ex.rows.empty()) {
-                        ex.stage(ex.stage_context, ex.request, 1);
-                        ++ssd_pos;
-                        continue;
+                    if (ssd_row_offset == 0) {
+                        if (!ex.stage(ex.stage_context, ex.request, 2)) { break; }
+                        if (ex.rows.empty()) {
+                            ex.stage(ex.stage_context, ex.request, 1);
+                            ++ssd_pos;
+                            continue;
+                        }
                     }
-                    const size_t need = expert_need(ex);
-                    if (!b.indices.empty() && used_bytes + need > slot_cap) { break; }
-                    b.indices.push_back(idx);
+                    const size_t chunk_rows = std::min(max_chunk_rows, ex.rows.size() - ssd_row_offset);
+                    const size_t need = expert_need(ex, chunk_rows);
+                    if (!b.items.empty() && used_bytes + need > slot_cap) { break; }
+                    const bool is_last = (ssd_row_offset + chunk_rows == ex.rows.size());
+                    b.items.push_back({ idx, ssd_row_offset, chunk_rows, is_last });
                     used_bytes += need;
-                    batch_rows += ex.rows.size();
+                    batch_rows += chunk_rows;
                     b.has_ssd = true;
-                    ++ssd_pos;
+                    if (is_last) {
+                        ++ssd_pos;
+                        ssd_row_offset = 0;
+                    } else {
+                        ssd_row_offset += chunk_rows;
+                    }
                 }
 
                 // Priority 2: if no SSD expert is ready yet, run ready RAM experts rather than stalling the GPU.
                 // Keep SSD batches pure-SSD so their ring credits return as quickly as possible, while RAM batches
                 // overlap into the alternate ping-pong slot. While SSD reads remain pending, bound filler RAM batches
                 // to 8 experts / ntokens rows so newly-landed SSD slots are drained promptly.
-                if (b.indices.empty() && ram_pos < ram_order.size()) {
+                if (b.items.empty() && ram_pos < ram_order.size()) {
                     const bool ssd_pending = ssd_pos < ssd_order.size();
                     const size_t ram_max_count = ssd_pending ? std::min<size_t>(max_prefill_experts, 8) : max_prefill_experts;
                     const size_t ram_max_rows = ssd_pending ? size_t(ntokens) : std::numeric_limits<size_t>::max();
-                    while (ram_pos < ram_order.size() && b.indices.size() < ram_max_count) {
+                    while (ram_pos < ram_order.size() && b.items.size() < ram_max_count) {
                         const size_t idx = ram_order[ram_pos];
                         const lane_expert & ex = experts[idx];
-                        const size_t need = expert_need(ex);
-                        if (!b.indices.empty() && (used_bytes + need > slot_cap || batch_rows + ex.rows.size() > ram_max_rows)) {
+                        const size_t chunk_rows = std::min(max_chunk_rows, ex.rows.size() - ram_row_offset);
+                        const size_t need = expert_need(ex, chunk_rows);
+                        if (!b.items.empty() && (used_bytes + need > slot_cap || batch_rows + chunk_rows > ram_max_rows)) {
                             break;
                         }
-                        b.indices.push_back(idx);
+                        const bool is_last = (ram_row_offset + chunk_rows == ex.rows.size());
+                        b.items.push_back({ idx, ram_row_offset, chunk_rows, is_last });
                         used_bytes += need;
-                        batch_rows += ex.rows.size();
-                        ++ram_pos;
+                        batch_rows += chunk_rows;
+                        if (is_last) {
+                            ++ram_pos;
+                            ram_row_offset = 0;
+                        } else {
+                            ram_row_offset += chunk_rows;
+                        }
                     }
                 }
 
                 // Priority 3: only pending SSD experts remain. Never block while an inflight GPU batch is running.
-                if (b.indices.empty() && ssd_pos < ssd_order.size()) {
+                if (b.items.empty() && ssd_pos < ssd_order.size()) {
                     if (!allow_blocking) { return b; }
-                    const size_t idx = ssd_order[ssd_pos++];
+                    const size_t idx = ssd_order[ssd_pos];
                     const lane_expert & head = experts[idx];
                     const auto wait_start = now_us();
                     const bool ready = head.stage(head.stage_context, head.request, 0) != 0;
                     stats.read_wait_us += elapsed_us(wait_start);
                     if (!ready) {
+                        ++ssd_pos;
                         if (failure.empty()) { failure = "a read of the GPU lane failed"; }
                         continue;
                     }
                     if (head.rows.empty()) {
                         head.stage(head.stage_context, head.request, 1);
+                        ++ssd_pos;
                         continue;
                     }
-                    b.indices.push_back(idx);
-                    used_bytes = expert_need(head);
+                    const size_t head_chunk = std::min(max_chunk_rows, head.rows.size());
+                    const bool head_last = (head_chunk == head.rows.size());
+                    b.items.push_back({ idx, 0, head_chunk, head_last });
+                    used_bytes = expert_need(head, head_chunk);
                     b.has_ssd = true;
-                    while (ssd_pos < ssd_order.size() && b.indices.size() < batch_experts &&
-                            b.indices.size() < max_prefill_experts) {
+                    if (head_last) {
+                        ++ssd_pos;
+                        ssd_row_offset = 0;
+                    } else {
+                        ssd_row_offset = head_chunk;
+                    }
+                    while (ssd_pos < ssd_order.size() && b.items.size() < batch_experts &&
+                            b.items.size() < max_prefill_experts) {
                         const size_t more_idx = ssd_order[ssd_pos];
                         const lane_expert & more = experts[more_idx];
-                        if (!more.stage(more.stage_context, more.request, 2)) { break; }
-                        if (more.rows.empty()) {
-                            more.stage(more.stage_context, more.request, 1);
-                            ++ssd_pos;
-                            continue;
+                        if (ssd_row_offset == 0) {
+                            if (!more.stage(more.stage_context, more.request, 2)) { break; }
+                            if (more.rows.empty()) {
+                                more.stage(more.stage_context, more.request, 1);
+                                ++ssd_pos;
+                                continue;
+                            }
                         }
-                        const size_t need = expert_need(more);
+                        const size_t chunk_rows = std::min(max_chunk_rows, more.rows.size() - ssd_row_offset);
+                        const size_t need = expert_need(more, chunk_rows);
                         if (used_bytes + need > slot_cap) { break; }
-                        b.indices.push_back(more_idx);
+                        const bool is_last = (ssd_row_offset + chunk_rows == more.rows.size());
+                        b.items.push_back({ more_idx, ssd_row_offset, chunk_rows, is_last });
                         used_bytes += need;
-                        ++ssd_pos;
+                        if (is_last) {
+                            ++ssd_pos;
+                            ssd_row_offset = 0;
+                        } else {
+                            ssd_row_offset += chunk_rows;
+                        }
                     }
                 }
 
-                if (b.indices.empty()) { return b; }
+                if (b.items.empty()) { return b; }
                 try {
                     build_prefill_batch(b, use_gpu_gather, use_gpu_post_norm, norm_offset);
                     prefill_prep_us += b.prep_us;
@@ -2310,8 +2494,11 @@ struct lane {
                 } catch (const std::exception & e) {
                     failure = e.what();
                     free_prefill_ctx(b);
-                    release_prefill_credits(b.indices);
-                    b.indices.clear();
+                    // An earlier chunk may still read this same SSD slot. Let the caller
+                    // synchronize before returning credits or draining further reads.
+                    if (!allow_blocking) { return b; }
+                    release_prefill_credits(b.items);
+                    b.items.clear();
                     b.has_ssd = false;
                 }
             }
@@ -2330,9 +2517,10 @@ struct lane {
                 if (failure.empty()) {
                     staged.submit_time = now_us();
                     staged.overlapped_cpu_us = 0.0;
-                    if (ggml_backend_graph_compute_async(backend, staged.graph) != GGML_STATUS_SUCCESS) {
+                    if (!reserve_backend_graph(staged.graph) ||
+                            ggml_backend_graph_compute_async(backend, staged.graph) != GGML_STATUS_SUCCESS) {
                         failure = "the GPU lane's graph failed";
-                        release_prefill_credits(staged.indices);
+                        release_prefill_credits(staged.items);
                         free_prefill_ctx(staged);
                         continue;
                     }
@@ -2340,7 +2528,7 @@ struct lane {
                     staged = {};
                     next_slot = double_buf ? (1 - inflight.slot_idx) : 0;
                 } else {
-                    release_prefill_credits(staged.indices);
+                    release_prefill_credits(staged.items);
                     free_prefill_ctx(staged);
                     continue;
                 }
@@ -2364,7 +2552,7 @@ struct lane {
             // reflecting CPU work rather than pure GPU time; exclude it from the GPU speed regression.
             const bool clean_gpu_sample = inflight.overlapped_cpu_us == 0.0 || sync_wait_us > 15.0;
             // GPU is done reading inflight's weights: return SSD ring credits immediately before accumulating outputs.
-            release_prefill_credits(inflight.indices);
+            release_prefill_credits(inflight.items);
 
             prefill_batch completed = std::move(inflight);
             inflight = {};
@@ -2372,17 +2560,18 @@ struct lane {
             if (staged.ready && failure.empty()) {
                 staged.submit_time = now_us();
                 staged.overlapped_cpu_us = 0.0;
-                if (ggml_backend_graph_compute_async(backend, staged.graph) != GGML_STATUS_SUCCESS) {
+                if (!reserve_backend_graph(staged.graph) ||
+                        ggml_backend_graph_compute_async(backend, staged.graph) != GGML_STATUS_SUCCESS) {
                     failure = "the GPU lane's graph failed";
-                    release_prefill_credits(staged.indices);
+                    release_prefill_credits(staged.items);
                     free_prefill_ctx(staged);
                 } else {
                     inflight = std::move(staged);
                     staged = {};
                     next_slot = double_buf ? (1 - inflight.slot_idx) : 0;
                 }
-            } else if (staged.ready) {
-                release_prefill_credits(staged.indices);
+            } else if (!staged.items.empty()) {
+                release_prefill_credits(staged.items);
                 free_prefill_ctx(staged);
             }
 
@@ -2453,7 +2642,7 @@ struct lane {
             if (!ungated && options->post_norm) { post_norm.assign(options->post_norm, options->post_norm + latent); }
             post_norm_eps = options->post_norm_eps;
             failure.clear(); stats = {}; fit = {}; fallback_fit = {};
-            if (!pass_ready || work_slots[0].bytes < min_prefill_slot_bytes(tokens)) {
+            if (!pass_ready || pass_tokens < tokens || work_slots[0].bytes < min_prefill_slot_bytes(tokens)) {
                 throw std::runtime_error("the GPU lane was given a pass it did not reserve");
             }
             experts.clear();
@@ -2895,10 +3084,13 @@ void * create_lane(const settings::snapshot *, const runtime_services * services
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_buffer_from_host_ptr")) : nullptr;
         created->weight_align = reg ? reinterpret_cast<lane::weight_align_fn>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_weight_alignment")) : nullptr;
+        created->pool_hold = reg ? reinterpret_cast<lane::pool_hold_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_pool_hold")) : nullptr;
         created->decode_host_enabled = can_decode_host(device, created->import_no_res);
         // Its own backend: the lane's worker runs while the context's graph waits for the sink.
         created->backend = ggml_backend_dev_init(device, nullptr);
         if (!created->backend) { throw std::runtime_error("the GPU lane cannot open its device"); }
+        if (created->pool_hold) { created->pool_hold(created->backend, true); }
         created->tensor_alignment = ggml_backend_get_alignment(created->backend);
         return created.release();
     } catch (const std::exception & e) {

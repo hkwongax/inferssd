@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -473,6 +474,400 @@ static void test_stream_abort_logging() {
             "stream abort test: expected abnormal stream termination warning in server log");
 }
 
+// Verifies two SSE liveness/diagnostic invariants over real HTTP:
+// 1. Consecutive empty-SSE partial chunks arriving faster than sse_ping_interval must NOT starve
+//    periodic SSE pings, and must emit a privacy-safe [srv_stream_silent] warning + recovery line.
+// 2. Complete silence (zero results arriving past sse_ping_interval) must emit an SSE ping and
+//    a privacy-safe [srv_stream_stall] diagnostic line reporting numeric loop-phase state only.
+static void test_empty_chunk_ping_and_stall_logging(const fs::path & model) {
+    const auto log_path = fs::temp_directory_path() / ("inferssd-stream-ping-stall-" +
+        std::to_string(std::random_device{}()) + ".log");
+    struct log_guard {
+        const fs::path & path;
+        ~log_guard() {
+            common_log_flush(common_log_main());
+            common_log_set_file(common_log_main(), nullptr);
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    } lguard{log_path};
+
+    common_log_set_file(common_log_main(), log_path.string().c_str());
+    common_log_set_verbosity_thold(LOG_LEVEL_INFO);
+
+    common_params params;
+    params.model.path = model.string();
+    params.devices = { nullptr };
+    params.n_gpu_layers = 0;
+    params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 1;
+    params.n_ctx = 128;
+    params.n_parallel = 1;
+    params.fit_params = params.warmup = false;
+    params.hostname = "127.0.0.1";
+    params.port = 0;
+    params.sse_ping_interval = 1;
+
+    server_context context;
+    require(context.load_model(params), "ping/stall test: could not load fixture model");
+    auto channel = context.get_response_reader();
+
+    std::atomic<int> mode{0}; // 0 = empty chunks every 80ms; 1 = stalled silence for 1.3s
+    std::atomic<bool> stop_sender{false};
+    std::thread sender;
+    channel.queue_tasks.on_new_task([&](server_task && task) {
+        if (task.type != SERVER_TASK_TYPE_COMPLETION) {
+            return;
+        }
+        if (sender.joinable()) {
+            sender.join();
+        }
+        const int cur_mode = mode.load();
+        const int tid = task.id;
+        const size_t idx = task.index;
+        sender = std::thread([&, cur_mode, tid, idx] {
+            auto begin = std::make_unique<server_task_result_cmpl_partial>();
+            begin->id = tid;
+            begin->index = idx;
+            begin->is_begin = true;
+            begin->res_type = TASK_RESPONSE_TYPE_OAI_CHAT;
+            channel.queue_results.send(std::move(begin));
+
+            if (cur_mode == 0) {
+                // Stream 20 empty chunks every 80ms (~1.6s total > 1s sse_ping_interval).
+                // Each result arrives well within the 1s interval, so resetting the ping timer per
+                // result would emit zero pings; preserving last_emit_ms emits a ping at ~1s.
+                for (int k = 1; k <= 20 && !stop_sender.load(); ++k) {
+                    std::this_thread::sleep_for(80ms);
+                    auto empty_chunk = std::make_unique<server_task_result_cmpl_partial>();
+                    empty_chunk->id = tid;
+                    empty_chunk->index = idx;
+                    empty_chunk->res_type = TASK_RESPONSE_TYPE_OAI_CHAT;
+                    empty_chunk->content = "";
+                    empty_chunk->n_decoded = k;
+                    empty_chunk->oaicompat_model = "test-model";
+                    empty_chunk->oaicompat_cmpl_id = "ping-test";
+                    channel.queue_results.send(std::move(empty_chunk));
+                }
+            } else {
+                std::this_thread::sleep_for(1300ms);
+            }
+
+            auto text = std::make_unique<server_task_result_cmpl_partial>();
+            text->id = tid;
+            text->index = idx;
+            text->res_type = TASK_RESPONSE_TYPE_OAI_CHAT;
+            text->content = "OK_PAYLOAD";
+            text->n_decoded = 21;
+            text->oaicompat_model = "test-model";
+            text->oaicompat_cmpl_id = "ping-test";
+            channel.queue_results.send(std::move(text));
+
+            auto fin = std::make_unique<server_task_result_cmpl_final>();
+            fin->id = tid;
+            fin->index = idx;
+            fin->stream = true;
+            fin->res_type = TASK_RESPONSE_TYPE_OAI_CHAT;
+            fin->stop = STOP_TYPE_EOS;
+            fin->n_decoded = 21;
+            fin->oaicompat_model = "test-model";
+            fin->oaicompat_cmpl_id = "ping-test";
+            channel.queue_results.send(std::move(fin));
+        });
+    });
+    channel.queue_tasks.on_update_slots([] {});
+
+    server_routes routes(params, context);
+    routes.init_routes();
+    routes.update_meta(context);
+    server_http_context http;
+    require(http.init(params), "ping/stall test: could not init HTTP server");
+    http.post("/v1/chat/completions", routes.post_chat_completions);
+    http.is_ready.store(true);
+    require(http.start(), "ping/stall test: could not start HTTP server");
+
+    std::thread worker([&] { context.start_loop(); });
+    {
+        struct cleanup {
+            server_context & context;
+            server_http_context & http;
+            std::thread & worker;
+            std::thread & sender;
+            std::atomic<bool> & stop_sender;
+            ~cleanup() {
+                stop_sender.store(true);
+                http.stop();
+                http.thread.join();
+                context.terminate();
+                worker.join();
+                if (sender.joinable()) {
+                    sender.join();
+                }
+            }
+        } stop{context, http, worker, sender, stop_sender};
+
+        httplib::Client client("127.0.0.1", http.port);
+        client.set_read_timeout(8s);
+
+        const std::string canary = "PRIVATE_CANARY_PROMPT_948271";
+        const std::string body =
+            std::string("{\"model\":\"test-model\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"") +
+            canary + "\"}]}";
+
+        // 1. Empty-chunk stream must still emit SSE keepalive ping and complete normally.
+        mode.store(0);
+        std::string wire_empty;
+        auto res0 = client.Post("/v1/chat/completions", httplib::Headers{}, body, "application/json",
+            [&](const char * data, size_t len) {
+                wire_empty.append(data, len);
+                return true;
+            });
+        require(res0 && res0->status == 200, "ping/stall test: empty-chunk request failed");
+        require(wire_empty.find(":\n\n") != std::string::npos,
+                "ping/stall test: empty chunks starved SSE keepalive ping");
+        require(wire_empty.find("OK_PAYLOAD") != std::string::npos &&
+                wire_empty.find("[DONE]") != std::string::npos,
+                "ping/stall test: empty-chunk stream did not deliver final payload");
+
+        // 2. Stalled stream must emit SSE keepalive ping and log [srv_stream_stall].
+        mode.store(1);
+        std::string wire_stall;
+        auto res1 = client.Post("/v1/chat/completions", httplib::Headers{}, body, "application/json",
+            [&](const char * data, size_t len) {
+                wire_stall.append(data, len);
+                return true;
+            });
+        require(res1 && res1->status == 200, "ping/stall test: stall request failed");
+        require(wire_stall.find(":\n\n") != std::string::npos,
+                "ping/stall test: stalled stream did not emit SSE keepalive ping");
+        require(wire_stall.find("OK_PAYLOAD") != std::string::npos,
+                "ping/stall test: stalled stream did not deliver final payload");
+    }
+
+    common_log_flush(common_log_main());
+    std::ifstream in(log_path);
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    const std::string logs = buf.str();
+
+    require(logs.find("[srv_stream_silent]") != std::string::npos &&
+            logs.find("empty_chunks=") != std::string::npos &&
+            logs.find("silent_ms=") != std::string::npos &&
+            logs.find("[srv_stream_silent] recovered") != std::string::npos,
+            "ping/stall test: missing [srv_stream_silent] warning or recovery log");
+    require(logs.find("[srv_stream_stall]") != std::string::npos &&
+            logs.find("stall_timeouts=1") != std::string::npos &&
+            logs.find("loop_phase=") != std::string::npos &&
+            logs.find("decode_calls=") != std::string::npos,
+            "ping/stall test: missing [srv_stream_stall] diagnostic log");
+    require(logs.find("PRIVATE_CANARY_PROMPT_948271") == std::string::npos &&
+            logs.find("OK_PAYLOAD") == std::string::npos,
+            "ping/stall test: diagnostic log leaked prompt or completion text");
+}
+
+// Exercises real server_context::update_slots() (not a scripted no-op) to verify:
+// 1. A reused slot running a multi-batch prompt reports n_decoded=0 during prefill rather than
+//    leaking the previous request's decoded token count into loop_diag and [srv_stream_stall].
+// 2. loop_diag.decode_calls increments 1-to-1 with actual llama_decode() invocations, reports
+//    phase=decode inside llama_decode(), and returns to phase=idle once slots drain.
+static void test_loop_diag_real_update_slots(const fs::path & model) {
+    const auto log_path = fs::temp_directory_path() / ("inferssd-loop-diag-real-" +
+        std::to_string(std::random_device{}()) + ".log");
+    struct log_guard {
+        const fs::path & path;
+        ~log_guard() {
+            common_log_flush(common_log_main());
+            common_log_set_file(common_log_main(), nullptr);
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    } lguard{log_path};
+
+    common_log_set_file(common_log_main(), log_path.string().c_str());
+    common_log_set_verbosity_thold(LOG_LEVEL_INFO);
+
+    struct eval_probe {
+        server_context * ctx = nullptr;
+        std::mutex mu;
+        std::vector<server_loop_diag_snapshot> snaps;
+        uint64_t eval_decodes = 0;
+        std::atomic<bool> stall_next_prefill{false};
+        bool stalled_once = false;
+    } probe;
+
+    common_params params;
+    params.model.path = model.string();
+    params.devices = { nullptr };
+    params.n_gpu_layers = 0;
+    params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 1;
+    params.n_ctx = 128;
+    params.n_batch = 4;
+    params.n_ubatch = 4;
+    params.n_parallel = 1;
+    params.fit_params = params.warmup = false;
+    params.hostname = "127.0.0.1";
+    params.port = 0;
+    params.sse_ping_interval = 1;
+    params.cb_eval = [](ggml_tensor * t, bool ask, void * user_data) -> bool {
+        if (!t || !user_data) {
+            return true;
+        }
+        const bool is_target = std::strcmp(t->name, "attn_norm-0") == 0;
+        if (ask) {
+            return is_target;
+        }
+        if (!is_target) {
+            return true;
+        }
+        auto * p = static_cast<eval_probe *>(user_data);
+        const auto snap = p->ctx->get_loop_diag_snapshot();
+        bool do_sleep = false;
+        {
+            std::lock_guard<std::mutex> lock(p->mu);
+            ++p->eval_decodes;
+            p->snaps.push_back(snap);
+            // SLOT_STATE_PROCESSING_PROMPT == 3
+            if (p->stall_next_prefill.load() && !p->stalled_once && snap.active_slot_state == 3) {
+                p->stalled_once = true;
+                do_sleep = true;
+            }
+        }
+        if (do_sleep) {
+            // Hold inside real llama_decode() past sse_ping_interval so the HTTP stream
+            // emits an SSE ping and logs [srv_stream_stall] from live loop_diag state.
+            std::this_thread::sleep_for(1250ms);
+        }
+        return true;
+    };
+    params.cb_eval_user_data = &probe;
+
+    server_context context;
+    probe.ctx = &context;
+    require(context.load_model(params), "real loop_diag test: could not load fixture model");
+    {
+        std::lock_guard<std::mutex> lock(probe.mu);
+        probe.eval_decodes = 0;
+        probe.snaps.clear();
+    }
+
+    server_routes routes(params, context);
+    routes.init_routes();
+    routes.update_meta(context);
+    server_http_context http;
+    require(http.init(params), "real loop_diag test: could not init HTTP server");
+    http.post("/v1/chat/completions", routes.post_chat_completions);
+    http.is_ready.store(true);
+    require(http.start(), "real loop_diag test: could not start HTTP server");
+
+    std::thread worker([&] { context.start_loop(); });
+    {
+        struct cleanup {
+            server_context & context;
+            server_http_context & http;
+            std::thread & worker;
+            ~cleanup() {
+                http.stop();
+                http.thread.join();
+                context.terminate();
+                worker.join();
+            }
+        } stop{context, http, worker};
+
+        auto wait_idle = [&]() {
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (context.get_loop_diag_snapshot().phase == 0) {
+                    return true;
+                }
+                std::this_thread::sleep_for(5ms);
+            }
+            return false;
+        };
+
+        // 1. First request on slot 0 decodes 3 tokens so slot.n_decoded == 3 before release.
+        {
+            auto reader = context.get_response_reader();
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id = reader.get_new_id();
+            task.tokens = server_tokens(llama_tokens(4, 42), false);
+            task.params.n_predict = 3;
+            task.params.sampling.temp = 0;
+            task.params.sampling.ignore_eos = true;
+            reader.post_task(std::move(task));
+            auto res = reader.next([] { return false; });
+            auto * fin = dynamic_cast<server_task_result_cmpl_final *>(res.get());
+            require(fin != nullptr && fin->n_decoded == 3,
+                    "real loop_diag test: first request did not decode 3 tokens");
+            require(wait_idle(), "real loop_diag test: loop did not return to idle after request 1");
+
+            const auto snap = context.get_loop_diag_snapshot();
+            std::lock_guard<std::mutex> lock(probe.mu);
+            require(snap.decode_calls == probe.eval_decodes && snap.decode_calls == 3,
+                    "real loop_diag test: decode_calls did not match actual llama_decode count on request 1");
+            require(snap.last_decode_ms > 0, "real loop_diag test: last_decode_ms was not recorded");
+            bool saw_gen_progress = false;
+            for (const auto & s : probe.snaps) {
+                require(s.phase == 2, "real loop_diag test: phase was not decode inside llama_decode");
+                // SLOT_STATE_GENERATING == 5
+                if (s.active_slot_state == 5 && s.n_decoded >= 1) {
+                    saw_gen_progress = true;
+                }
+            }
+            require(saw_gen_progress, "real loop_diag test: did not observe generation n_decoded progress");
+            probe.snaps.clear();
+        }
+
+        // 2. Second request reuses slot 0 over real HTTP SSE with a long prompt (> n_batch=4) so
+        //    slot.state == SLOT_STATE_PROCESSING_PROMPT while llama_decode() stalls > 1s.
+        probe.stall_next_prefill.store(true);
+        httplib::Client client("127.0.0.1", http.port);
+        client.set_read_timeout(10s);
+        std::string wire;
+        const std::string req_body =
+            R"({"model":"test-model","stream":true,"max_tokens":1,"messages":[{"role":"user","content":"0123456789abcdefghijklmnopqrstuvwxyz"}]})";
+        auto http_res = client.Post("/v1/chat/completions", httplib::Headers{}, req_body, "application/json",
+            [&](const char * data, size_t len) {
+                wire.append(data, len);
+                return true;
+            });
+        require(http_res && http_res->status == 200, "real loop_diag test: HTTP request 2 failed");
+        require(wire.find(":\n\n") != std::string::npos && wire.find("[DONE]") != std::string::npos,
+                "real loop_diag test: HTTP request 2 did not emit SSE ping and complete");
+        require(wait_idle(), "real loop_diag test: loop did not return to idle after request 2");
+
+        const auto snap2 = context.get_loop_diag_snapshot();
+        std::lock_guard<std::mutex> lock(probe.mu);
+        require(probe.stalled_once, "real loop_diag test: did not stall inside multi-batch prompt prefill");
+        require(snap2.decode_calls == probe.eval_decodes && snap2.decode_calls > 3,
+                "real loop_diag test: decode_calls diverged from actual llama_decode count on request 2");
+        int prefill_batches = 0;
+        for (const auto & s : probe.snaps) {
+            require(s.phase == 2, "real loop_diag test: phase was not decode during request 2");
+            // SLOT_STATE_PROCESSING_PROMPT == 3
+            if (s.active_slot_state == 3) {
+                ++prefill_batches;
+                require(s.n_decoded == 0,
+                        "real loop_diag test: reused slot leaked previous request n_decoded during prefill");
+            }
+        }
+        require(prefill_batches >= 2, "real loop_diag test: expected multi-batch prefill on reused slot");
+    }
+
+    common_log_flush(common_log_main());
+    std::ifstream in(log_path);
+    bool saw_prefill_stall = false;
+    for (std::string line; std::getline(in, line);) {
+        if (line.find("[srv_stream_stall]") != std::string::npos &&
+            line.find("loop_phase=decode ") != std::string::npos &&
+            line.find("slot_state=3 ") != std::string::npos &&
+            line.find("n_decoded=0 ") != std::string::npos) {
+            saw_prefill_stall = true;
+            break;
+        }
+    }
+    require(saw_prefill_stall,
+            "real loop_diag test: [srv_stream_stall] did not report live decode phase with n_decoded=0 during prefill");
+}
+
 int main() {
     const auto model = fs::temp_directory_path() / ("inferssd-anthropic-stream-" +
         std::to_string(std::random_device{}()) + ".gguf");
@@ -486,6 +881,8 @@ int main() {
         check_slot_start_preserves_first_delta();
         write_model(model);
         test_wire(model);
+        test_empty_chunk_ping_and_stall_logging(model);
+        test_loop_diag_real_update_slots(model);
         test_stream_abort_logging();
         return 0;
     } catch (const std::exception & error) {

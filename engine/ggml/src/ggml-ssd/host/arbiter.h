@@ -37,10 +37,13 @@ struct client_config {
 struct actions {
     // Publishes the GPU tier's finished deferred uploads and returns their RAM leases.
     std::function<void()> collect_deferred;
-    // Unified memory: the GPU tier gives blocks back for `bytes` more in both terms (false when it could not).
-    std::function<bool(uint64_t bytes)> reclaim_tier;
-    // The RAM cache gives slots back until room for `bytes` fits (false when it cannot).
-    std::function<bool(uint64_t bytes)> reclaim_cache;
+    // Unified memory: the GPU tier gives blocks back until the free memory holds `bytes` (the request, the open
+    // prefill's pages and the pending tickets) and the envelope the request, `device` of it device memory (false when
+    // it could not).
+    std::function<bool(uint64_t bytes, uint64_t device)> reclaim_tier;
+    // The RAM cache gives slots back until `host` bytes of host memory and `device` of device memory in this DRAM fit
+    // (false when it cannot).
+    std::function<bool(uint64_t host, uint64_t device)> reclaim_cache;
 };
 // Who an admission is for, which decides what the reclaimer gives back for it
 // and what refuses it. An allocation outside the caches (compute and work
@@ -68,6 +71,7 @@ struct snapshot {
     bool configured = false, unified = false, reclaimable_file = false;
     uint64_t client_id = 0, reserve = 0, margin = 0, explicit_reserve = 0, floor = 0;
     uint64_t prefill_pages = 0, all_prefill_pages = 0, pending_bytes = 0, device_held = 0, all_device_held = 0;
+    uint64_t homes_device_held = 0; // the homed layers' part of device_held; the GPU tier holds the rest
     uint64_t returning = 0;
     uint64_t page_cache_held = 0;
     uint64_t file_reserve = 0, refaults = 0, file_updates = 0;
@@ -160,7 +164,8 @@ class context_client {
     [[nodiscard]] result<void> use_gpu(const char * pci_bus_id) noexcept;
     [[nodiscard]] result<void> clear_prefill_pages() noexcept { return set_prefill_pages(0); }
     [[nodiscard]] result<uint64_t> dram_bytes(uint64_t host, uint64_t device) const noexcept;
-    [[nodiscard]] result<room> measure(uint64_t extra, bool full_boost = false) const noexcept;
+    // `device`: device memory in this DRAM beside `host` (dram_bytes).
+    [[nodiscard]] result<room> measure(uint64_t host, bool full_boost = false, uint64_t device = 0) const noexcept;
     [[nodiscard]] result<room> project_decode_capacity(uint64_t extra = 0, bool full_boost = false) const noexcept;
     // Windows discrete GPUs: tightest remaining WDDM non-local (shared GPU memory) budget across the GPUs registered
     // via use_gpu(); returns UINT64_MAX when no discrete adapter matches or on non-Windows platforms.
@@ -186,7 +191,7 @@ class context_client {
     // caches: the reclaimer runs as take() runs it, and the room's limits
     // (room::within_limits) answer. It does not reserve a future allocation.
     // Production allocations must keep the returned take ticket.
-    [[nodiscard]] result<room> make_room(uint64_t extra) noexcept;
+    [[nodiscard]] result<room> make_room(uint64_t host, uint64_t device = 0) noexcept;
     [[nodiscard]] result<allocation_ticket> take(uint64_t host, uint64_t device = 0,
                            requester who = requester::outside, bool require_finite_cgroup = false,
                            allocation_class classification = allocation_class::external) noexcept;

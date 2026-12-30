@@ -33,6 +33,10 @@ struct room {
     // File-cache bytes currently counted inside `available` (macOS: max(0, file - filecache_min) * page_size;
     // Linux: Active(file) + Inactive(file) from /proc/meminfo; Windows: UINT64_MAX for standby list).
     uint64_t reclaimable_file = 0;
+    // Unified memory on Linux (ledger.h): freed device pages the GPU driver keeps, still charged to the envelope, that
+    // pending device allocations leave. The next device allocations take them without more room in the envelope, host
+    // memory cannot. device_shortage: what of cgroup_shortage freeing device memory lowers even while they are kept.
+    uint64_t device_pool = 0, device_shortage = 0;
     [[nodiscard]] bool fits() const noexcept { return !cgroup_shortage && !system_shortage; }
     [[nodiscard]] uint64_t shortage() const noexcept { return std::max(cgroup_shortage, system_shortage); }
     // What both readable terms leave; UINT64_MAX when neither binds.
@@ -149,6 +153,15 @@ struct ledger_terms {
         const uint64_t need = add(add(r.floor, prefill_pages), extra);
         r.system_shortage = need > available ? need - available : 0;
         r.system_surplus = available > need ? available - need : 0;
+    }
+    // Unified memory: `kept` of the memory available is with the GPU driver, for its next allocations (ledger.h). The
+    // kernel takes it from there only as it reclaims, and takes file pages with it: the open prefill's go before the
+    // layers that read them have run. So those pages and `host` more bytes of host memory need the rest.
+    void host_term(uint64_t kept, uint64_t host, room & r) const noexcept {
+        if (!kept || !r.system) { return; }
+        const uint64_t rest = r.available > kept ? r.available - kept : 0, need = add(prefill_pages, host);
+        r.system_shortage = std::max(r.system_shortage, need > rest ? need - rest : 0);
+        r.system_surplus = r.system_shortage ? 0 : std::min(r.system_surplus, rest - need);
     }
 };
 

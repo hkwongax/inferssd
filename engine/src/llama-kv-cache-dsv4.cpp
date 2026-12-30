@@ -436,7 +436,6 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
         // Emit restore/snapshot entries for all layout streams so that the
         // graph tensor sizes do not depend on the ubatch's sequence count.
         // Streams not present in the ubatch get no-op entries.
-        // fork: unreachable (n_rs_seq is always 0), kept to mirror upstream
         for (uint32_t stream = 0; stream < n_stream; ++stream) {
             llama_seq_id seq_id = -1;
             if (n_stream == 1) {
@@ -750,9 +749,9 @@ llama_dsv4_comp_state::llama_dsv4_comp_state(
         std::vector<ggml_tensor *> kv_stream;
         std::vector<ggml_tensor *> score_stream;
 
-        for (uint32_t s = 0; s < n_stream; ++s) {
-            kv_stream.push_back(ggml_view_2d(ctx, kv, n_embd_state, state_size, kv->nb[1], s*kv->nb[2]));
-            score_stream.push_back(ggml_view_2d(ctx, score, n_embd_state, state_size, score->nb[1], s*score->nb[2]));
+        for (uint32_t p = 0; p < n_planes; ++p) {
+            kv_stream.push_back(ggml_view_2d(ctx, kv, n_embd_state, state_size, kv->nb[1], p*kv->nb[2]));
+            score_stream.push_back(ggml_view_2d(ctx, score, n_embd_state, state_size, score->nb[1], p*score->nb[2]));
         }
 
         map_layer_ids[il] = layers.size();
@@ -763,7 +762,7 @@ llama_dsv4_comp_state::llama_dsv4_comp_state(
     for (auto & [buft, ctx] : ctx_map) {
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
         if (!buf) {
-            throw std::runtime_error("failed to allocate buffer for DSV4 compressor state");
+            throw llama_memory_alloc_error("failed to allocate buffer for DSV4 compressor state");
         }
 
         ggml_backend_buffer_clear(buf, 0);
@@ -801,9 +800,10 @@ void llama_dsv4_comp_state::clear(llama_seq_id seq_id, bool data) {
     }
 }
 
-void llama_dsv4_comp_state::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst) {
+void llama_dsv4_comp_state::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, uint32_t src_rs_idx) {
     GGML_ASSERT(seq_id_src >= 0 && (uint32_t) seq_id_src < n_stream);
     GGML_ASSERT(seq_id_dst >= 0 && (uint32_t) seq_id_dst < n_stream);
+    GGML_ASSERT(src_rs_idx <= n_rs_seq);
 
     if (seq_id_src == seq_id_dst) {
         return;
@@ -811,7 +811,7 @@ void llama_dsv4_comp_state::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_
 
     clear(seq_id_dst, true);
 
-    sc_info.ssrc.push_back((uint32_t) seq_id_src);
+    sc_info.ssrc.push_back(src_rs_idx*n_stream + (uint32_t) seq_id_src);
     sc_info.sdst.push_back((uint32_t) seq_id_dst);
 }
 
@@ -953,14 +953,8 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     hparams_lid(model.hparams),
     n_seq_max(n_seq_max),
     n_rs_seq(n_rs_seq),
-    rs_idx(n_seq_max, 0) {
-
-    // fork: recurrent-state rollback needs llama_batch_allocr::split_equal(..., n_keep_tail), which this
-    // fork does not have. Without it the trailing tokens of a sequence can be split across ubatches and
-    // the rollback snapshots would be wrong, so refuse instead of silently corrupting state.
-    if (n_rs_seq != 0) {
-        throw std::runtime_error("DSV4 KV cache: n_rs_seq > 0 (recurrent-state rollback) is not supported in this build");
-    }
+    rs_idx(n_seq_max, 0),
+    rs_max(n_seq_max, 0) {
 
     const layer_filter_cb filter_raw = [&](int32_t il) {
         if (filter && !filter(il)) {
@@ -1198,9 +1192,9 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
     };
 
     // Match llama_kv_cache_iswa splitting when DSV4 compressed state does not
-    // require per-sequence graph layout.
+    // require per-sequence graph layout or recurrent rollback tail preservation.
     do {
-        if (raw_per_seq || comp_per_seq) {
+        if (raw_per_seq || comp_per_seq || n_rs_seq > 0) {
             break;
         }
 
@@ -1236,9 +1230,12 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
             if (has_coupled) {
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
-                // fork: split_equal() has no n_keep_tail argument; it is only needed for rollback
-                // (n_rs_seq > 0), which the constructor rejects
-                ubatch = balloc.split_equal(n_ubatch, raw_per_seq || comp_per_seq);
+                // [TAG_RECURRENT_ROLLBACK_SPLITS]
+                // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
+                const uint32_t n_keep_tail = n_rs_seq > 0 && n_ubatch > 1
+                        ? std::min<uint32_t>(n_rs_seq + 1, n_ubatch)
+                        : 0;
+                ubatch = balloc.split_equal(n_ubatch, raw_per_seq || comp_per_seq, n_keep_tail);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -1303,19 +1300,15 @@ bool llama_kv_cache_dsv4::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
             bool res = true;
 
             res = res & kv_raw->seq_rm(seq_id, p0, -1);
-            res = res & kv_csa->seq_rm(seq_id, p0/DSV4_CSA_RATIO, -1);
-            res = res & kv_hca->seq_rm(seq_id, p0/DSV4_HCA_RATIO, -1);
-            res = res & kv_lid->seq_rm(seq_id, p0/DSV4_CSA_RATIO, -1);
+            res = res & kv_csa->seq_rm(seq_id, p0/csa_state->get_ratio(), -1);
+            res = res & kv_hca->seq_rm(seq_id, p0/hca_state->get_ratio(), -1);
+            res = res & kv_lid->seq_rm(seq_id, p0/lid_state->get_ratio(), -1);
 
             return res;
         }
 
-        if (n_rs_seq == 0) {
-            return false;
-        }
-
         const llama_pos rollback = pos_max - (p0 - 1);
-        if (rollback < 1 || rollback > (llama_pos) n_rs_seq) {
+        if (rollback < 1 || rollback > (llama_pos) rs_max[seq_id]) {
             return false;
         }
 
@@ -1343,18 +1336,23 @@ bool llama_kv_cache_dsv4::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
 
 void llama_kv_cache_dsv4::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     GGML_ASSERT(p0 <= 0 && p1 < 0 && "DSV4 only supports full sequence copies");
+    GGML_ASSERT(seq_id_src >= 0 && (uint32_t) seq_id_src < n_seq_max);
+    GGML_ASSERT(seq_id_dst >= 0 && (uint32_t) seq_id_dst < n_seq_max);
 
     kv_raw->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     kv_csa->seq_cp(seq_id_src, seq_id_dst, -1, -1);
     kv_hca->seq_cp(seq_id_src, seq_id_dst, -1, -1);
     kv_lid->seq_cp(seq_id_src, seq_id_dst, -1, -1);
 
-    csa_state->seq_cp(seq_id_src, seq_id_dst);
-    hca_state->seq_cp(seq_id_src, seq_id_dst);
-    lid_state->seq_cp(seq_id_src, seq_id_dst);
+    const uint32_t src_rs_idx = rs_idx[seq_id_src];
+
+    csa_state->seq_cp(seq_id_src, seq_id_dst, src_rs_idx);
+    hca_state->seq_cp(seq_id_src, seq_id_dst, src_rs_idx);
+    lid_state->seq_cp(seq_id_src, seq_id_dst, src_rs_idx);
 
     if (seq_id_src != seq_id_dst) {
         rs_idx[seq_id_dst] = 0;
+        rs_max[seq_id_dst] = 0;
     }
 }
 
@@ -1645,21 +1643,37 @@ const std::vector<uint32_t> & llama_kv_cache_dsv4::get_rs_idx() const {
     return rs_idx;
 }
 
-void llama_kv_cache_dsv4::reset_rs_idx_for_ubatches(const std::vector<llama_ubatch> & ubatches) {
+void llama_kv_cache_dsv4::update_rs_for_ubatch(const llama_ubatch & ubatch) {
     if (n_rs_seq == 0) {
         return;
     }
 
-    for (const llama_ubatch & ubatch : ubatches) {
-        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-            for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
-                const llama_seq_id seq_id = ubatch.seq_id[i][s];
-                if (seq_id >= 0 && (uint32_t) seq_id < n_seq_max) {
-                    rs_idx[seq_id] = 0;
-                }
+    std::vector<uint32_t> n_seq_tokens(n_seq_max, 0);
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
+            const llama_seq_id seq_id = ubatch.seq_id[i][s];
+            if (seq_id >= 0 && (uint32_t) seq_id < n_seq_max) {
+                n_seq_tokens[seq_id]++;
             }
         }
     }
+
+    // the ubatch consumes any pending rollback and leaves snapshots for its own tokens only
+    for (uint32_t seq_id = 0; seq_id < n_seq_max; ++seq_id) {
+        if (n_seq_tokens[seq_id] > 0) {
+            rs_idx[seq_id] = 0;
+            rs_max[seq_id] = std::min(n_seq_tokens[seq_id], n_rs_seq);
+        }
+    }
+}
+
+llama_kv_cache_dsv4::rs_state llama_kv_cache_dsv4::save_rs_state() const {
+    return { rs_idx, rs_max };
+}
+
+void llama_kv_cache_dsv4::restore_rs_state(rs_state && saved) noexcept {
+    rs_idx.swap(saved.idx);
+    rs_max.swap(saved.max);
 }
 
 void llama_kv_cache_dsv4::clear_compressed(llama_seq_id seq_id, bool data) {
@@ -1692,8 +1706,10 @@ void llama_kv_cache_dsv4::clear_compressed(llama_seq_id seq_id, bool data) {
 
     if (seq_id >= 0) {
         rs_idx[seq_id] = 0;
+        rs_max[seq_id] = 0;
     } else {
         std::fill(rs_idx.begin(), rs_idx.end(), 0);
+        std::fill(rs_max.begin(), rs_max.end(), 0);
     }
 }
 
@@ -2017,6 +2033,7 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
         slot_info_vec_t sinfos_raw_swa_read,
         std::vector<llama_ubatch> ubatches,
         std::vector<llama_ubatch> ubatches_raw) :
+    kv(kv),
     ubatches(std::move(ubatches)),
     plans_csa(dsv4_build_comp_plans(this->ubatches, kv->get_csa_state()->get_ratio(), kv->get_csa_state()->get_overlap(),
                 kv->get_csa_state()->get_state_size(), kv->get_csa()->get_size(), kv->get_csa_state()->get_n_stream(),
@@ -2053,7 +2070,6 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
     hca_state(kv->get_hca_state()),
     lid_state(kv->get_lid_state()),
     status(ctx_raw->get_status()) {
-    kv->reset_rs_idx_for_ubatches(this->ubatches);
 }
 
 llama_kv_cache_dsv4_context::~llama_kv_cache_dsv4_context() = default;
@@ -2074,12 +2090,27 @@ bool llama_kv_cache_dsv4_context::next() {
 }
 
 bool llama_kv_cache_dsv4_context::save_precompute() {
-    return !ubatches.empty() && ctx_raw->save_precompute();
+    if (ubatches.empty()) {
+        return false;
+    }
+    if (kv != nullptr) {
+        precompute_rs = kv->save_rs_state();
+    }
+    return ctx_raw->save_precompute();
 }
 
-bool llama_kv_cache_dsv4_context::restore_precompute() noexcept { return ctx_raw->restore_precompute(); }
+bool llama_kv_cache_dsv4_context::restore_precompute() noexcept {
+    if (kv != nullptr && precompute_rs.has_value()) {
+        kv->restore_rs_state(std::move(*precompute_rs));
+        precompute_rs.reset();
+    }
+    return ctx_raw->restore_precompute();
+}
 
-void llama_kv_cache_dsv4_context::discard_precompute() noexcept { ctx_raw->discard_precompute(); }
+void llama_kv_cache_dsv4_context::discard_precompute() noexcept {
+    precompute_rs.reset();
+    ctx_raw->discard_precompute();
+}
 
 bool llama_kv_cache_dsv4_context::apply() {
     assert(!llama_memory_status_is_fail(status));
@@ -2087,6 +2118,10 @@ bool llama_kv_cache_dsv4_context::apply() {
     bool res = true;
 
     res = res & ctx_raw->apply();
+
+    if (kv != nullptr && !ubatches.empty()) {
+        kv->update_rs_for_ubatch(ubatches[i_next]);
+    }
 
     if (ctx_csa_mem) {
         res = res & ctx_csa_mem->apply();

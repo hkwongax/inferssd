@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from statistics import median
 from typing import Any, Optional, Union, cast
 
 from inferssd.configuration.settings import Snapshot
@@ -92,6 +93,56 @@ def user_speculates(extra: Sequence[str], environment: Mapping[str, str]) -> boo
     return any(argument.split("=", 1)[0].startswith(SPEC_OPTIONS) for argument in extra) or any(
         key.startswith("LLAMA_ARG_SPEC") for key in environment
     )
+
+
+def _resident_placement_bytes(priced: ModelFacts) -> int:
+    """Resident non-routed weight bytes occupying GPU/host placement capacity.
+
+    Active per-token traffic (`dense_read_bytes`) counts only top-k slices of ordinary-graph
+    packed MoE weights (such as a MoE paired drafter), whereas all slices stay resident in VRAM
+    (`cuda_layer_bytes`). When `dense_read_bytes` is absent (for example in catalog or recorded
+    facts), `cuda_layer_bytes` excludes CPU-only lookup tables (token_embd / Engram) that do not
+    occupy GPU memory.
+    """
+    cuda_bytes = sum(priced.cuda_layer_bytes)
+    if priced.dense_read_bytes is not None:
+        return max(priced.dense_read_bytes, cuda_bytes)
+    return cuda_bytes if priced.cuda_layer_bytes else priced.dense_bytes
+
+
+def _vram_budget_bytes(value: object) -> Optional[int]:
+    """Effective byte cap from `vram.budget` ('auto' -> None, 0 -> disabled, positive bytes)."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return max(0, value)
+    return None
+
+
+def _calibrate_probe_sink_ms(
+    model: ModelFacts,
+    priced: ModelFacts,
+    est: Optional[Estimate],
+    probe_cpu_base_ms: float,
+) -> Optional[float]:
+    """Calibrate the CPU-executed share of routed_ms(est) when decode-probe sink_ms exceeds
+    the synthetic pre-download CPU matvec estimate."""
+    base_ms = None if est is None else routed_ms(est)
+    if (
+        est is None
+        or base_ms is None
+        or model.experts is None
+        or priced.experts is None
+        or probe_cpu_base_ms <= 0.0
+    ):
+        return base_ms
+    cpu_share = 1.0 - est.components.get("gpu_execution_fraction", 0.0)
+    if cpu_share <= 0.0:
+        return base_ms
+    est_cpu_ms = est.components.get("cpu_experts_ms", 0.0)
+    layer_scale = priced.experts.layers / model.experts.layers
+    probe_cpu_ms = probe_cpu_base_ms * layer_scale * cpu_share
+    if probe_cpu_ms <= est_cpu_ms:
+        return base_ms
+    return base_ms + (probe_cpu_ms - est_cpu_ms)
 
 
 def plan(
@@ -230,14 +281,55 @@ def plan(
     if user_speculates(s.inputs.extra, s.env):
         return planned(strategy, "draft head: the user configures speculative decoding")
 
-    def estimated(priced: ModelFacts) -> Estimate:
-        # Facts recorded without what a token reads whole keep every dense byte resident.
-        read = priced.dense_bytes if priced.dense_read_bytes is None else priced.dense_read_bytes
-        return decode_estimate(characteristics, priced, read, runtime, platform, key)
+    plain_plan = planned(strategy)
+
+    def estimated(
+        priced: ModelFacts,
+        *,
+        vram_budget_bytes: Optional[int],
+        vram_reserve_mib: Optional[int],
+    ) -> Estimate:
+        # When dense_read_bytes is absent (recorded/catalog facts), fall back to the GPU
+        # placement footprint (excluding CPU-pinned lookup tables) rather than raw dense_bytes.
+        placement = _resident_placement_bytes(priced)
+        read = placement if priced.dense_read_bytes is None else priced.dense_read_bytes
+        return decode_estimate(
+            characteristics,
+            priced,
+            read,
+            runtime,
+            platform,
+            key,
+            dense_placement_bytes=placement,
+            vram_budget_bytes=vram_budget_bytes,
+            vram_reserve_mib=vram_reserve_mib,
+            allow_gpu_bandwidth_fallback=True,
+        )
 
     is_dense = model.experts is None
-    plain = None if is_dense else estimated(model)
-    plain_ms = None if plain is None else routed_ms(plain)
+    plain_vram_reserve = plain_plan.settings.at("vram.reserve_mib")
+    plain_vram_reserve_mib = (
+        cast(int, plain_vram_reserve.value) if plain_vram_reserve.origin != "default" else None
+    )
+    plain_vram_budget = _vram_budget_bytes(plain_plan.settings.at("vram.budget").value)
+    plain = (
+        None
+        if is_dense
+        else estimated(
+            model,
+            vram_budget_bytes=plain_vram_budget,
+            vram_reserve_mib=plain_vram_reserve_mib,
+        )
+    )
+    plain_zero_vram = (
+        None
+        if is_dense
+        else estimated(
+            model,
+            vram_budget_bytes=0,
+            vram_reserve_mib=plain_vram_reserve_mib,
+        )
+    )
     rejections: list[str] = []
     # (cost_ms, label, drafted_strategy, head, expert_source, win_note)
     admitted: list[tuple[float, str, Strategy, str, bool, str]] = []
@@ -278,6 +370,56 @@ def plan(
             notes=drafted.notes + (f"draft head: {label}, drafts of up to {max_tokens} tokens",),
         )
         drafted_plan = planned(drafted, head=head, draft_is_expert_source=expert_source)
+        # Skip automatic candidates whose resident GPU weights already exceed the launch's
+        # effective memory room before loading the target model for a decode probe.
+        eff_reserve = drafted_plan.settings.at("vram.reserve_mib")
+        eff_headroom = drafted_plan.settings.at("host.headroom_mib")
+        eff_budget = drafted_plan.settings.at("host.budget_mib")
+        pool, gpu_room = dense_gpu_residency_room(
+            characteristics,
+            runtime,
+            platform,
+            vram_reserve_mib=cast(int, eff_reserve.value)
+            if eff_reserve.origin != "default"
+            else None,
+            host_headroom_mib=cast(int, eff_headroom.value)
+            if eff_headroom.origin != "default"
+            else None,
+            host_budget_mib=cast(int, eff_budget.value) if eff_budget.origin != "default" else None,
+        )
+        if pool is not None:
+            if is_dense:
+                plain_bytes = (
+                    sum(model.cuda_layer_bytes) if model.cuda_layer_bytes else model.dense_bytes
+                )
+                loaded_bytes = (
+                    sum(facts.cuda_layer_bytes) if facts.cuda_layer_bytes else facts.dense_bytes
+                )
+                companion_bytes = max(0, loaded_bytes - plain_bytes)
+                if plain_bytes <= gpu_room < loaded_bytes:
+                    rejections.append(
+                        f"draft head: {label} left out; loading it breaks full GPU residency "
+                        f"of the dense target model ({plain_bytes / (1 << 30):.2f} GiB plain "
+                        f"vs {loaded_bytes / (1 << 30):.2f} GiB loaded for "
+                        f"{gpu_room / (1 << 30):.2f} GiB {pool})"
+                    )
+                    continue
+                if candidate.parallel and companion_bytes > gpu_room:
+                    rejections.append(
+                        f"draft head: {label} left out; companion resident weights "
+                        f"({companion_bytes / (1 << 30):.2f} GiB) exceed available {pool} "
+                        f"({gpu_room / (1 << 30):.2f} GiB)"
+                    )
+                    continue
+            else:
+                loaded_bytes = _resident_placement_bytes(facts)
+                if loaded_bytes > gpu_room:
+                    rejections.append(
+                        f"draft head: {label} left out; resident weights "
+                        f"({loaded_bytes / (1 << 30):.2f} GiB) exceed available {pool} "
+                        f"({gpu_room / (1 << 30):.2f} GiB)"
+                    )
+                    continue
         measured = draft_head.measure(drafted_plan)
         if isinstance(measured, str):
             rejections.append(f"draft head: {label} left out; its decode probe failed: {measured}")
@@ -292,13 +434,38 @@ def plan(
         # if the tail draft layer itself still ran on the CPU sink (draft["sink_ms"] > 0), charge
         # the full measured draft step time so its sink cost is not dropped. Dense models have no
         # routed experts, so target and draft step times are measured directly.
-        loaded = None if is_dense else estimated(facts)
+        eff_vram_reserve = drafted_plan.settings.at("vram.reserve_mib")
+        eff_vram_reserve_mib = (
+            cast(int, eff_vram_reserve.value) if eff_vram_reserve.origin != "default" else None
+        )
+        eff_vram_budget = _vram_budget_bytes(drafted_plan.settings.at("vram.budget").value)
+        loaded = (
+            None
+            if is_dense
+            else estimated(
+                facts,
+                vram_budget_bytes=eff_vram_budget,
+                vram_reserve_mib=eff_vram_reserve_mib,
+            )
+        )
         rows = measured["rows"][: max_tokens + 1]
         target_gpu_homed = not is_dense and all(row["sink_ms"] == 0 for row in rows)
         draft_gpu_homed = not is_dense and measured["draft"]["sink_ms"] == 0
         all_gpu_homed = target_gpu_homed and draft_gpu_homed
-        probe_plain_ms = None if (is_dense or target_gpu_homed) else plain_ms
-        head_ms = None if (is_dense or target_gpu_homed or loaded is None) else routed_ms(loaded)
+        if is_dense or target_gpu_homed:
+            probe_plain_ms: Optional[float] = None
+            head_ms: Optional[float] = None
+        else:
+            per_row_sinks = [float(row["sink_ms"]) / row["rows"] for row in rows if row["rows"] > 0]
+            measured_sink_ms = median(per_row_sinks) if per_row_sinks else 0.0
+            plain_storage_0gpu = (
+                plain_zero_vram.components.get("storage_ms", 0.0)
+                if plain_zero_vram is not None
+                else 0.0
+            )
+            probe_cpu_base_ms = max(0.0, measured_sink_ms - plain_storage_0gpu)
+            probe_plain_ms = _calibrate_probe_sink_ms(model, model, plain, probe_cpu_base_ms)
+            head_ms = _calibrate_probe_sink_ms(model, facts, loaded, probe_cpu_base_ms)
         draft_step_ms = (
             measured["draft"]["ms"]
             if target_gpu_homed and not draft_gpu_homed
@@ -352,47 +519,12 @@ def plan(
         )
         if is_dense:
             homes = measured.get("homes")
-            if homes is not None:
-                if homes["held"] < homes["target"] and homes["plain_target_fits"]:
-                    rejections.append(
-                        f"draft head: {label} left out; loading it breaks full GPU residency of "
-                        f"the dense target model ({homes['held']}/{homes['target']} held); "
-                        + numbers
-                    )
-                    continue
-            else:
-                eff_reserve = drafted_plan.settings.at("vram.reserve_mib")
-                eff_headroom = drafted_plan.settings.at("host.headroom_mib")
-                eff_budget = drafted_plan.settings.at("host.budget_mib")
-                pool, gpu_room = dense_gpu_residency_room(
-                    characteristics,
-                    runtime,
-                    platform,
-                    vram_reserve_mib=cast(int, eff_reserve.value)
-                    if eff_reserve.origin != "default"
-                    else None,
-                    host_headroom_mib=cast(int, eff_headroom.value)
-                    if eff_headroom.origin != "default"
-                    else None,
-                    host_budget_mib=cast(int, eff_budget.value)
-                    if eff_budget.origin != "default"
-                    else None,
+            if homes is not None and homes["held"] < homes["target"] and homes["plain_target_fits"]:
+                rejections.append(
+                    f"draft head: {label} left out; loading it breaks full GPU residency of "
+                    f"the dense target model ({homes['held']}/{homes['target']} held); " + numbers
                 )
-                if pool is not None:
-                    plain_bytes = (
-                        sum(model.cuda_layer_bytes) if model.cuda_layer_bytes else model.dense_bytes
-                    )
-                    loaded_bytes = (
-                        sum(facts.cuda_layer_bytes) if facts.cuda_layer_bytes else facts.dense_bytes
-                    )
-                    if plain_bytes <= gpu_room < loaded_bytes:
-                        rejections.append(
-                            f"draft head: {label} left out; loading it breaks full GPU residency "
-                            f"of the dense target model ({plain_bytes / (1 << 30):.2f} GiB plain "
-                            f"vs {loaded_bytes / (1 << 30):.2f} GiB loaded for "
-                            f"{gpu_room / (1 << 30):.2f} GiB {pool}); " + numbers
-                        )
-                        continue
+                continue
         elif not target_gpu_homed:
             homes = measured.get("homes")
             if homes is not None:
@@ -417,6 +549,7 @@ def plan(
                         )
                         continue
         best_breakeven: Optional[float] = None
+        best_token_acceptance: Optional[float] = None
         if choice.length is not None:
             be_values = [
                 be
@@ -425,6 +558,14 @@ def plan(
             ]
             if be_values:
                 best_breakeven = min(be_values)
+            tok_values = [
+                tok
+                for n, cost_n in enumerate(choice.costs_ms, start=1)
+                if cost_n < choice.plain_ms
+                and (tok := choice.breakeven_token_acceptance(n)) is not None
+            ]
+            if tok_values:
+                best_token_acceptance = min(tok_values)
         if choice.length is None:
             least = min(choice.costs_ms, default=None)
             rejections.append(
@@ -439,6 +580,13 @@ def plan(
             rejections.append(
                 f"draft head: {label} left out; requires {best_breakeven * 100:.1f}% mean draft "
                 f"acceptance to break even (above {limit_pct:.0f}% threshold); " + numbers
+            )
+        elif best_token_acceptance is not None and best_token_acceptance > MAX_BREAKEVEN_ACCEPTANCE:
+            limit_pct = MAX_BREAKEVEN_ACCEPTANCE * 100
+            rejections.append(
+                f"draft head: {label} left out; requires {best_token_acceptance * 100:.1f}% "
+                f"per-token draft acceptance to break even (above {limit_pct:.0f}% threshold); "
+                + numbers
             )
         else:
             cost = choice.costs_ms[choice.length - 1]

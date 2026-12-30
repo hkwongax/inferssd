@@ -5325,6 +5325,106 @@ bool test_vulkan_admission_and_vmm_rounding(
                      rec_both == 300 * MiB &&
                      rec_kernel == 500 * MiB,
                      "10k-reclaim: vk_heap_reconcile_uncredited_bytes tracks BO-cache reuse and catch-up accurately") && ok;
+
+        // 2e. Settling asynchronous driver/kernel BO unmaps (e.g. AMDGPU/RADV delayed delete):
+        //     - Fast path (0 uncredited or raw free already covers need + headroom): 0 sleeps/queries.
+        //     - Delayed release: polls until raw free rises to cover need + headroom and retires credit.
+        //     - Concurrent external allocation (10 MiB): stops as soon as raw free covers need + headroom
+        //       instead of burning remaining polls waiting on unrelated external usage.
+        //     - Frozen telemetry: caps at max_polls and preserves uncredited bytes.
+        //     - Full credit retired while raw free still short (external pressure): stops immediately
+        //       once remaining credit hits 0 so caller can reclaim again.
+        {
+            uint64_t b = 32566 * MiB, u = 31800 * MiB; // raw free = 766 MiB >= 248 + 256
+            size_t polls = 99, sleeps = 0, queries = 0;
+            const size_t rem_fast = ssd::gpu::vk_settle_uncredited_reclaim(
+                b, u, 248 * MiB, 256 * MiB, 490 * MiB, 50,
+                [&](uint64_t &, uint64_t &) { ++queries; return true; },
+                [&]() { ++sleeps; return true; },
+                &polls);
+            ok = require(rem_fast == 490 * MiB && polls == 0 && sleeps == 0 && queries == 0,
+                         "10k-reclaim: vk_settle_uncredited_reclaim skips polling when raw free already covers need+headroom") && ok;
+            b = u;
+            const size_t rem_empty = ssd::gpu::vk_settle_uncredited_reclaim(
+                b, u, 248 * MiB, 256 * MiB, 0, 50,
+                [&](uint64_t &, uint64_t &) { ++queries; return true; },
+                [&]() { ++sleeps; return true; },
+                &polls);
+            ok = require(rem_empty == 0 && polls == 0 && sleeps == 0 && queries == 0,
+                         "10k-reclaim: no polling without outstanding credit") && ok;
+        }
+        {
+            // Simulated RADV two-block delayed unmap: coupled for 3 polls, block 1 frees on poll 4,
+            // block 2 frees on poll 5 -> settles on poll 4 once raw free (518 MiB) >= 248 + 256 MiB.
+            uint64_t b = 32076 * MiB, u = 31803 * MiB; // raw free = 273 MiB < 504 MiB
+            size_t polls = 0, sleeps = 0;
+            const size_t rem = ssd::gpu::vk_settle_uncredited_reclaim(
+                b, u, 248 * MiB, 256 * MiB, 490 * MiB, 50,
+                [&](uint64_t & nb, uint64_t & nu) {
+                    if (sleeps < 4) { nb = 32076 * MiB; nu = 31803 * MiB; }
+                    else if (sleeps == 4) { nb = 32321 * MiB; nu = 31803 * MiB; } // +245 MiB -> 518 MiB free
+                    else { nb = 32566 * MiB; nu = 31803 * MiB; }
+                    return true;
+                },
+                [&]() { ++sleeps; return true; },
+                &polls);
+            ok = require(polls == 4 && sleeps == 4 && b == 32321 * MiB && u == 31803 * MiB && rem == 245 * MiB,
+                         "10k-reclaim: vk_settle_uncredited_reclaim stops as soon as delayed release restores need+headroom") && ok;
+        }
+        {
+            // External process takes 10 MiB while 490 MiB frees -> raw free jumps to 753 MiB (>= 504 MiB)
+            // with 10 MiB residual uncredited; stops immediately without burning remaining polls.
+            uint64_t b = 32076 * MiB, u = 31803 * MiB;
+            size_t polls = 0, sleeps = 0;
+            const size_t rem = ssd::gpu::vk_settle_uncredited_reclaim(
+                b, u, 248 * MiB, 256 * MiB, 490 * MiB, 50,
+                [&](uint64_t & nb, uint64_t & nu) {
+                    if (sleeps == 1) { nb = 32556 * MiB; nu = 31803 * MiB; }
+                    else { nb = 32076 * MiB; nu = 31803 * MiB; }
+                    return true;
+                },
+                [&]() { ++sleeps; return true; },
+                &polls);
+            ok = require(polls == 1 && sleeps == 1 && rem == 10 * MiB && (b - u) == 753 * MiB,
+                         "10k-reclaim: vk_settle_uncredited_reclaim does not spin on residual external budget drop") && ok;
+        }
+        {
+            // Permanently frozen telemetry caps at max_polls and preserves uncredited credit.
+            uint64_t b = 32076 * MiB, u = 31803 * MiB;
+            size_t polls = 0, sleeps = 0;
+            const size_t rem = ssd::gpu::vk_settle_uncredited_reclaim(
+                b, u, 248 * MiB, 256 * MiB, 490 * MiB, 5,
+                [&](uint64_t & nb, uint64_t & nu) { nb = 32076 * MiB; nu = 31803 * MiB; return true; },
+                [&]() { ++sleeps; return true; },
+                &polls);
+            ok = require(polls == 5 && sleeps == 5 && rem == 490 * MiB,
+                         "10k-reclaim: vk_settle_uncredited_reclaim bounds permanently frozen telemetry at max_polls") && ok;
+        }
+        {
+            // A slow wake can consume the whole deadline before the poll count is exhausted.
+            uint64_t b = 32076 * MiB, u = 31803 * MiB;
+            size_t polls = 0, queries = 0;
+            const size_t rem = ssd::gpu::vk_settle_uncredited_reclaim(
+                b, u, 248 * MiB, 256 * MiB, 490 * MiB, 50,
+                [&](uint64_t & nb, uint64_t & nu) { ++queries; nb = b; nu = u; return true; },
+                [&]() { return queries == 0; },
+                &polls);
+            ok = require(polls == 1 && queries == 1 && rem == 490 * MiB,
+                         "10k-reclaim: no further polls after the settle deadline") && ok;
+        }
+        {
+            // All 245 MiB freed BOs settle via coupled allocation by another thread/process (usage +245,
+            // budget +245, raw free flat at 273 < 504): remaining drops to 0 on poll 1 and stops immediately.
+            uint64_t b = 32076 * MiB, u = 31803 * MiB;
+            size_t polls = 0, sleeps = 0;
+            const size_t rem = ssd::gpu::vk_settle_uncredited_reclaim(
+                b, u, 248 * MiB, 256 * MiB, 245 * MiB, 50,
+                [&](uint64_t & nb, uint64_t & nu) { nb = 32321 * MiB; nu = 32048 * MiB; return true; },
+                [&]() { ++sleeps; return true; },
+                &polls);
+            ok = require(polls == 1 && sleeps == 1 && rem == 0 && (b - u) == 273 * MiB,
+                         "10k-reclaim: vk_settle_uncredited_reclaim exits immediately once credit fully reconciles") && ok;
+        }
     }
 
     // 3. F8: Exact production allocation sequence boundary (1024 tokens, width 4096, 256-byte alignment):
@@ -5405,6 +5505,265 @@ bool test_vulkan_admission_and_vmm_rounding(
         ok = require(!ok_short && f_short.cause == SSD_RESERVE_FAIL_RESOURCE &&
                      f_short.has_deficit && f_short.deficit_bytes == 1,
                      "10k-seq: 1 byte below minimum fails cleanly with deficit=1") && ok;
+
+        // 10k-seq-scratch: mandatory backend scratch requirement must be included in every early
+        // refusal (work, out, scratch, input), exact boundary is attainable without gather crowding
+        // out scratch, and unmeasured/impossible scratch suppresses exact deficit.
+        auto run_seq_scratch = [&](size_t avail_bytes, size_t scratch_need, bool scratch_possible, bool scratch_exact,
+                                   ssd_reserve_failure & out_fail) -> bool {
+            size_t cur_free = avail_bytes;
+            size_t scratch_held = 0;
+            ggml_backend_alloc_failure_info lf = {};
+            bool have_lf = false;
+            auto alloc = [&](size_t sz) -> size_t {
+                have_lf = false;
+                lf = {};
+                if (sz > cur_free) {
+                    have_lf = true;
+                    lf = { true, false, true, sz - cur_free };
+                    return 0;
+                }
+                cur_free -= sz;
+                return sz;
+            };
+            auto release = [&](size_t sz) { cur_free += sz; };
+            auto last_fail = [&](ggml_backend_alloc_failure_info * out) -> bool {
+                if (!have_lf) { return false; }
+                *out = lf;
+                return true;
+            };
+            auto reserve_scratch = [&]() -> bool {
+                have_lf = false;
+                lf = {};
+                if (!scratch_possible) {
+                    have_lf = true;
+                    lf = { false, false, false, 0 };
+                    return false;
+                }
+                if (scratch_need == 0) {
+                    return true;
+                }
+                if (scratch_need > cur_free) {
+                    have_lf = true;
+                    lf = { true, false, scratch_exact, scratch_exact ? (scratch_need - cur_free) : 0 };
+                    return false;
+                }
+                cur_free -= scratch_need;
+                scratch_held = scratch_need;
+                return true;
+            };
+            auto release_scratch = [&]() {
+                cur_free += scratch_held;
+                scratch_held = 0;
+            };
+            const ssd::gpu::vk_prefill_mandatory_spec spec = {
+                /*gpu_gather_ok=*/true, 1024, 1024,
+                /*work=*/4 * MiB, /*out=*/4 * MiB,
+                /*x=*/16 * MiB, /*idx=*/8 * KiB, /*in=*/16 * MiB + 4 * KiB, /*max=*/256 * MiB,
+                /*scratch_need=*/scratch_need, /*scratch_possible=*/scratch_possible, /*scratch_exact=*/scratch_exact,
+            };
+            ssd::gpu::vk_prefill_mandatory_allocs<size_t> bufs = {};
+            const bool res = ssd::gpu::vk_reserve_prefill_mandatory_buffers(
+                spec, alloc, release, last_fail, reserve_scratch, release_scratch, last_fail, bufs, out_fail);
+            if (!res) {
+                ok = require(cur_free == avail_bytes && scratch_held == 0,
+                             "10k-seq-scratch: failed sequence rolls back all buffers and scratch") && ok;
+                return false;
+            }
+            return true;
+        };
+
+        const size_t scratch_req = 2 * MiB;
+        const size_t min_with_scratch = min_total + scratch_req;
+        ssd_reserve_failure fs_work = {}, fs_out = {}, fs_scratch = {}, fs_in = {}, fs_exact = {}, fs_short = {};
+        ssd_reserve_failure fs_unmeas = {}, fs_imposs = {};
+        // Work refusal: 2 MiB available (work needs 4 MiB) -> deficit = min_with_scratch - 2 MiB.
+        ok = require(!run_seq_scratch(2 * MiB, scratch_req, true, true, fs_work) &&
+                     fs_work.cause == SSD_RESERVE_FAIL_RESOURCE && fs_work.has_deficit &&
+                     fs_work.deficit_bytes == min_with_scratch - 2 * MiB,
+                     "10k-seq-scratch: work refusal includes mandatory scratch_need in exact deficit") && ok;
+        // Output refusal: 6 MiB available (work=4 MiB succeeds, out=4 MiB short by 2 MiB) -> includes in + scratch.
+        ok = require(!run_seq_scratch(6 * MiB, scratch_req, true, true, fs_out) &&
+                     fs_out.cause == SSD_RESERVE_FAIL_RESOURCE && fs_out.has_deficit &&
+                     fs_out.deficit_bytes == min_with_scratch - 6 * MiB,
+                     "10k-seq-scratch: output refusal includes mandatory scratch_need in exact deficit") && ok;
+        // Scratch refusal: 9 MiB available (work+out=8 MiB succeed, scratch=2 MiB short by 1 MiB) -> includes in.
+        ok = require(!run_seq_scratch(9 * MiB, scratch_req, true, true, fs_scratch) &&
+                     fs_scratch.cause == SSD_RESERVE_FAIL_RESOURCE && fs_scratch.has_deficit &&
+                     fs_scratch.deficit_bytes == min_with_scratch - 9 * MiB,
+                     "10k-seq-scratch: scratch refusal includes remaining input path in exact deficit") && ok;
+        // Input refusal: 12 MiB available (work+out+scratch=10 MiB succeed, in=16 MiB+4 KiB fails).
+        ok = require(!run_seq_scratch(12 * MiB, scratch_req, true, true, fs_in) &&
+                     fs_in.cause == SSD_RESERVE_FAIL_RESOURCE && fs_in.has_deficit &&
+                     fs_in.deficit_bytes == min_with_scratch - 12 * MiB,
+                     "10k-seq-scratch: input refusal reports exact remaining deficit after scratch succeeds") && ok;
+        // Exact boundary with scratch succeeds (gather rolls back x so in_buf fits after scratch); 1 byte below fails with deficit = 1.
+        ok = require(run_seq_scratch(min_with_scratch, scratch_req, true, true, fs_exact),
+                     "10k-seq-scratch: exact boundary including scratch succeeds") && ok;
+        ok = require(!run_seq_scratch(min_with_scratch - 1, scratch_req, true, true, fs_short) &&
+                     fs_short.cause == SSD_RESERVE_FAIL_RESOURCE && fs_short.has_deficit &&
+                     fs_short.deficit_bytes == 1,
+                     "10k-seq-scratch: 1 byte below scratch-inclusive minimum fails with deficit=1") && ok;
+        // Unmeasured scratch suppresses exact deficit (ineligible for KV conversion).
+        ok = require(!run_seq_scratch(6 * MiB, scratch_req, true, false, fs_unmeas) &&
+                     fs_unmeas.cause == SSD_RESERVE_FAIL_RESOURCE && !fs_unmeas.has_deficit &&
+                     fs_unmeas.deficit_bytes == 0,
+                     "10k-seq-scratch: unmeasured scratch clears has_deficit on early refusal") && ok;
+        // Impossible scratch classifies pass failure as non-resource OTHER.
+        ok = require(!run_seq_scratch(6 * MiB, 0, false, false, fs_imposs) &&
+                     fs_imposs.cause == SSD_RESERVE_FAIL_OTHER && !fs_imposs.has_deficit,
+                     "10k-seq-scratch: impossible scratch marks early refusal SSD_RESERVE_FAIL_OTHER") && ok;
+
+        // 10k-seq-two-heap: two eligible DEVICE_LOCAL heaps where primary is 4 MiB over budget and
+        // secondary BAR is full (0 free). A 16 MiB work allocation sees 20 MiB deficit on primary and
+        // 16 MiB on secondary: the tracker must preserve the primary heap's 20 MiB deficit (never
+        // taking the smaller secondary deficit), so adding out + in + exact scratch yields the true
+        // primary shortfall (never understating by 4 MiB to KV compression).
+        {
+            const uint64_t pri_budget = 64 * MiB;
+            const uint64_t pri_usage  = 68 * MiB; // 4 MiB over budget
+            const uint64_t sec_budget = 32 * MiB;
+            const uint64_t sec_usage  = 32 * MiB; // exactly full after reclaim
+
+            const size_t work_sz = 16 * MiB;
+            const size_t out_sz  = 4 * MiB;
+            const size_t x_sz    = 16 * MiB;
+            const size_t idx_sz  = 8 * KiB;
+            const size_t in_sz   = 16 * MiB + 4 * KiB;
+            const size_t scr_sz  = 2 * MiB;
+
+            // 1) Scratch planner marks scratch as primary and exact (secondary BAR cannot absorb it).
+            const ssd::gpu::vk_scratch_alloc_req scr_reqs[1] = { { scr_sz, 0b11u, false } };
+            const ssd::gpu::vk_heap_budget_snapshot heaps[2] = {
+                { true, true,  pri_budget, pri_usage },
+                { true, false, sec_budget, sec_usage },
+            };
+            const auto scr_plan = ssd::gpu::vk_plan_scratch_batch_admission(scr_reqs, 1, heaps, 2);
+            ok = require(scr_plan.action == ssd::gpu::vk_batch_admit_action::reclaim_and_check &&
+                         scr_plan.primary_heap_idx == 0 && scr_plan.primary_need_bytes == scr_sz &&
+                         scr_plan.deficit_exact,
+                         "10k-seq-two-heap: full secondary BAR marks scratch primary and exact") && ok;
+
+            // 2) Single-buffer tracker preserves primary 20 MiB deficit over secondary 16 MiB deficit.
+            auto run_two_heap_alloc = [&](uint64_t cur_pri_usage, uint64_t cur_sec_usage, size_t sz,
+                                          bool allow_primary, bool unmeasured_secondary,
+                                          ggml_backend_alloc_failure_info & out_lf,
+                                          bool & out_on_primary) -> bool {
+                out_lf = {};
+                out_on_primary = true;
+                ssd::gpu::vk_single_alloc_deficit_tracker tracker{ 0 };
+                if (allow_primary) {
+                    const size_t d0 = ssd::gpu::vk_heap_budget_deficit(pri_budget, cur_pri_usage, sz);
+                    if (d0 == 0) {
+                        out_on_primary = true;
+                        return true;
+                    }
+                    tracker.note_device_local_budget_reject(0, d0);
+                }
+                if (unmeasured_secondary) {
+                    tracker.note_unmeasured_failure();
+                } else {
+                    const size_t d1 = ssd::gpu::vk_heap_budget_deficit(sec_budget, cur_sec_usage, sz);
+                    if (d1 == 0) {
+                        out_on_primary = false;
+                        return true;
+                    }
+                    tracker.note_device_local_budget_reject(1, d1);
+                }
+                out_lf = { true, false, tracker.has_exact_primary_deficit(), tracker.exact_primary_deficit_bytes() };
+                return false;
+            };
+
+            ggml_backend_alloc_failure_info lf = {};
+            bool have_lf = false;
+            struct two_heap_buf { size_t sz = 0; bool on_primary = true; explicit operator bool() const { return sz > 0; } };
+            uint64_t live_pri = pri_usage;
+            uint64_t live_sec = sec_usage;
+            const ssd::gpu::vk_prefill_mandatory_spec spec2 = {
+                /*gpu_gather_ok=*/true, 1024, 1024,
+                work_sz, out_sz, x_sz, idx_sz, in_sz, /*max=*/256 * MiB,
+                scr_plan.primary_need_bytes, /*scratch_possible=*/true, scr_plan.deficit_exact,
+            };
+            ssd::gpu::vk_prefill_mandatory_allocs<two_heap_buf> bufs2 = {};
+            ssd_reserve_failure fail2 = {};
+            const bool ok2 = ssd::gpu::vk_reserve_prefill_mandatory_buffers(
+                spec2,
+                [&](size_t sz) -> two_heap_buf {
+                    have_lf = false;
+                    bool on_pri = true;
+                    if (!run_two_heap_alloc(live_pri, live_sec, sz, true, false, lf, on_pri)) {
+                        have_lf = true;
+                        return {};
+                    }
+                    if (on_pri) { live_pri += sz; } else { live_sec += sz; }
+                    return { sz, on_pri };
+                },
+                [&](two_heap_buf b) {
+                    if (b.on_primary) { live_pri -= b.sz; } else { live_sec -= b.sz; }
+                },
+                [&](ggml_backend_alloc_failure_info * out) -> bool {
+                    if (!have_lf) { return false; }
+                    *out = lf;
+                    return true;
+                },
+                []() { return false; },
+                []() {},
+                [](ggml_backend_alloc_failure_info *) { return false; },
+                [](const two_heap_buf & b) { return b.on_primary; },
+                []() { return true; },
+                bufs2, fail2);
+            const size_t expected_primary_shortfall =
+                (pri_usage - pri_budget) + work_sz + out_sz + std::min(x_sz + idx_sz, in_sz) + scr_sz;
+            ok = require(!ok2 && fail2.cause == SSD_RESERVE_FAIL_RESOURCE && fail2.has_deficit &&
+                         fail2.deficit_bytes == expected_primary_shortfall,
+                         "10k-seq-two-heap: primary 4 MiB overage + full secondary BAR reports exact primary shortfall (not secondary's)") && ok;
+
+            // 3) Secondary-only rejection (primary ineligible) and unmeasured failure both clear has_deficit.
+            ggml_backend_alloc_failure_info lf_sec_only = {}, lf_unmeas = {};
+            bool dummy_pri = true;
+            ok = require(!run_two_heap_alloc(pri_usage, sec_usage, work_sz, /*allow_primary=*/false, false, lf_sec_only, dummy_pri) &&
+                         !lf_sec_only.has_deficit && lf_sec_only.deficit_bytes == 0,
+                         "10k-seq-two-heap: secondary-only refusal never reports primary deficit") && ok;
+            ok = require(!run_two_heap_alloc(pri_usage, sec_usage, work_sz, /*allow_primary=*/true, /*unmeasured=*/true, lf_unmeas, dummy_pri) &&
+                         !lf_unmeas.has_deficit && lf_unmeas.deficit_bytes == 0,
+                         "10k-seq-two-heap: unmeasured failure alongside primary rejection clears exact deficit") && ok;
+
+            // 4) If an earlier mandatory buffer (work) landed on secondary BAR and a later buffer (out)
+            // fails on primary, rollback frees secondary rather than primary so exact deficit must be cleared.
+            live_pri = pri_usage;
+            live_sec = sec_budget - work_sz; // secondary has room for work (16 MiB), then becomes full
+            ssd_reserve_failure fail_spill = {};
+            const bool ok_spill = ssd::gpu::vk_reserve_prefill_mandatory_buffers(
+                spec2,
+                [&](size_t sz) -> two_heap_buf {
+                    have_lf = false;
+                    bool on_pri = true;
+                    if (!run_two_heap_alloc(live_pri, live_sec, sz, true, false, lf, on_pri)) {
+                        have_lf = true;
+                        return {};
+                    }
+                    if (on_pri) { live_pri += sz; } else { live_sec += sz; }
+                    return { sz, on_pri };
+                },
+                [&](two_heap_buf b) {
+                    if (b.on_primary) { live_pri -= b.sz; } else { live_sec -= b.sz; }
+                },
+                [&](ggml_backend_alloc_failure_info * out) -> bool {
+                    if (!have_lf) { return false; }
+                    *out = lf;
+                    return true;
+                },
+                []() { return false; },
+                []() {},
+                [](ggml_backend_alloc_failure_info *) { return false; },
+                [](const two_heap_buf & b) { return b.on_primary; },
+                []() { return true; },
+                bufs2, fail_spill);
+            ok = require(!ok_spill && fail_spill.cause == SSD_RESERVE_FAIL_RESOURCE &&
+                         !fail_spill.has_deficit && fail_spill.deficit_bytes == 0 &&
+                         live_pri == pri_usage && live_sec == sec_budget - work_sz,
+                         "10k-seq-two-heap: prior work on secondary BAR clears has_deficit when out fails on primary") && ok;
+        }
     }
 
     auto get_kv = [](llama_context * ctx) -> llama_kv_cache * {

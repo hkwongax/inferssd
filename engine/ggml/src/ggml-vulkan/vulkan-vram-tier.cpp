@@ -13,6 +13,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "../ggml-backend-impl.h"
 #include "../ggml-impl.h"
 
 #include "gpu-tier-settings.h"
@@ -127,9 +128,11 @@ struct vk_tier {
     uint64_t arena_epoch = 0;
     bool     adopt_next_decode = false;
 
+    using pool_hold_fn = void (*)(ggml_backend_t, bool);
     int device = -1;
     ggml_backend_dev_t dev = nullptr;
     ggml_backend_t backend = nullptr;
+    pool_hold_fn pool_hold = nullptr;
     ggml_backend_buffer_type_t dev_buft = nullptr;
     size_t dev_alignment = 256;
     size_t buft_max_size = size_t(1) << 30;
@@ -1615,6 +1618,161 @@ struct vk_tier {
 
     // ---- Decode & Prefill Workspace Buffers ----
 
+    bool reserve_backend_graph(ggml_cgraph * graph) {
+        if (!backend || !backend->iface.graph_reserve || !graph) { return true; }
+        return backend->iface.graph_reserve(backend, &graph, 1);
+    }
+
+    void release_backend_scratch() {
+        if (!backend || !backend->iface.graph_reserve) { return; }
+        if (pool_hold) { pool_hold(backend, false); }
+        ggml_cgraph * empty = nullptr;
+        (void) backend->iface.graph_reserve(backend, &empty, 0);
+        if (pool_hold) { pool_hold(backend, true); }
+    }
+
+    struct reserve_graph_bundle {
+        ggml_context * ctx   = nullptr;
+        ggml_cgraph *  graph = nullptr;
+        reserve_graph_bundle() = default;
+        reserve_graph_bundle(reserve_graph_bundle && o) noexcept : ctx(o.ctx), graph(o.graph) {
+            o.ctx = nullptr;
+            o.graph = nullptr;
+        }
+        reserve_graph_bundle & operator=(reserve_graph_bundle && o) noexcept {
+            if (this != &o) {
+                if (ctx) { ggml_free(ctx); }
+                ctx = o.ctx;
+                graph = o.graph;
+                o.ctx = nullptr;
+                o.graph = nullptr;
+            }
+            return *this;
+        }
+        ~reserve_graph_bundle() {
+            if (ctx) { ggml_free(ctx); }
+        }
+    };
+
+    // Collect reachable routed row counts in [1, max_rows] covering small-row matvec (1, 8),
+    // every Vulkan mul_mm workgroup-N tile boundary (multiples of 32 up to 4096, 128 above)
+    // where split-K scratch can peak strictly below max_rows, the unsliced 255 boundary below
+    // 2 * VK_MM_N_GRANULE, and exact FLOP-slicing cutoffs when exposed by the backend.
+    std::vector<int> collect_reserve_row_counts(int max_rows, bool has_fused_ug) const {
+        std::vector<int> rows;
+        if (max_rows <= 0) { return rows; }
+        rows.reserve(64);
+        rows.push_back(1);
+        if (max_rows > 1) {
+            rows.push_back(std::min(max_rows, 8));
+        }
+        const int dense_cap = std::min(max_rows, 4096);
+        for (int r = 32; r <= dense_cap; r += 32) {
+            rows.push_back(r);
+        }
+        if (max_rows >= 255) {
+            rows.push_back(255);
+        }
+        for (int r = 4096 + 128; r < max_rows; r += 128) {
+            rows.push_back(r);
+        }
+        if (ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr) {
+            using max_flops_fn = uint64_t (*)(ggml_backend_t);
+            if (auto get_flops = reinterpret_cast<max_flops_fn>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_max_flops_per_submit"))) {
+                const uint64_t max_flops = get_flops(backend);
+                auto add_slice_cutoff = [&](uint64_t k, uint64_t m) {
+                    if (max_flops == 0 || k == 0 || m == 0) { return; }
+                    const uint64_t cut = max_flops / (k * m);
+                    if (cut >= 256 && cut < uint64_t(max_rows)) {
+                        rows.push_back(int(cut));
+                    }
+                };
+                add_slice_cutoff(uint64_t(latent), uint64_t(hidden));
+                add_slice_cutoff(uint64_t(hidden), uint64_t(latent));
+                if (has_fused_ug) {
+                    add_slice_cutoff(uint64_t(latent), uint64_t(2) * uint64_t(hidden));
+                }
+            }
+        }
+        rows.push_back(max_rows);
+        std::sort(rows.begin(), rows.end());
+        rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+        return rows;
+    }
+
+    // Build a representative scratch sizing graph for all usable declared expert formats across
+    // all reachable routed row counts in [1, max_rows].
+    reserve_graph_bundle build_backend_formats_graph(int max_rows) {
+        reserve_graph_bundle out;
+        if (!backend || !backend->iface.graph_reserve || max_rows <= 0) { return out; }
+        size_t usable_count = 0;
+        bool any_fused_ug = false;
+        for (const auto & fmt : formats) {
+            if (!fmt.usable) { continue; }
+            ++usable_count;
+            const ggml_type t0 = ggml_type(fmt.type[0]);
+            const bool can_fuse =
+                !fmt.ungated && fmt.type[0] == fmt.type[1] &&
+                fmt.role_offset[1] == fmt.role_offset[0] + fmt.payload[0] &&
+                fmt.payload[0] == ggml_row_size(t0, latent) * size_t(hidden) &&
+                fmt.payload[1] == fmt.payload[0];
+            any_fused_ug = any_fused_ug || can_fuse;
+        }
+        if (usable_count == 0) { return out; }
+        const std::vector<int> row_counts = collect_reserve_row_counts(max_rows, any_fused_ug);
+        const size_t combos = usable_count * row_counts.size();
+        const size_t nodes = combos * 16 + 16;
+        const size_t mem_bytes = ggml_tensor_overhead() * nodes + ggml_graph_overhead_custom(nodes, false);
+        ggml_init_params params{ mem_bytes, nullptr, true };
+        out.ctx = ggml_init(params);
+        if (!out.ctx) { return out; }
+        out.graph = ggml_new_graph_custom(out.ctx, nodes, false);
+        for (const auto & fmt : formats) {
+            if (!fmt.usable) { continue; }
+            const ggml_type t0 = ggml_type(fmt.type[0]);
+            const ggml_type t1 = fmt.ungated ? GGML_TYPE_COUNT : ggml_type(fmt.type[1]);
+            const ggml_type t2 = ggml_type(fmt.type[2]);
+            const bool can_fuse =
+                !fmt.ungated && fmt.type[0] == fmt.type[1] &&
+                fmt.role_offset[1] == fmt.role_offset[0] + fmt.payload[0] &&
+                fmt.payload[0] == ggml_row_size(t0, latent) * size_t(hidden) &&
+                fmt.payload[1] == fmt.payload[0];
+            for (int rows : row_counts) {
+                ggml_tensor * x = ggml_new_tensor_2d(out.ctx, GGML_TYPE_F32, latent, rows);
+                ggml_tensor * up = ggml_new_tensor_2d(out.ctx, t0, latent, hidden);
+                ggml_build_forward_expand(out.graph, ggml_mul_mat(out.ctx, up, x));
+                if (!fmt.ungated) {
+                    ggml_tensor * gate = ggml_new_tensor_2d(out.ctx, t1, latent, hidden);
+                    ggml_build_forward_expand(out.graph, ggml_mul_mat(out.ctx, gate, x));
+                    if (can_fuse) {
+                        ggml_tensor * ug = ggml_new_tensor_2d(out.ctx, t0, latent, 2 * hidden);
+                        ggml_build_forward_expand(out.graph, ggml_mul_mat(out.ctx, ug, x));
+                    }
+                }
+                ggml_tensor * act = ggml_new_tensor_2d(out.ctx, GGML_TYPE_F32, hidden, rows);
+                ggml_tensor * down = ggml_new_tensor_2d(out.ctx, t2, hidden, latent);
+                ggml_build_forward_expand(out.graph, ggml_mul_mat(out.ctx, down, act));
+            }
+        }
+        return out;
+    }
+
+    // Pre-reserve Vulkan backend scratch buffers (prealloc_x/y/split_k/add_rms_partials)
+    // for all usable declared expert formats across reachable routed row counts so VRAM
+    // shortfalls report a structured reserve failure instead of aborting inside graph_compute.
+    bool reserve_backend_formats(int max_rows) {
+        if (!backend || !backend->iface.graph_reserve || max_rows <= 0) { return true; }
+        bool any_usable = false;
+        for (const auto & fmt : formats) {
+            if (fmt.usable) { any_usable = true; break; }
+        }
+        if (!any_usable) { return true; }
+        reserve_graph_bundle bundle = build_backend_formats_graph(max_rows);
+        if (!bundle.graph) { return false; }
+        return reserve_backend_graph(bundle.graph);
+    }
+
     void free_decode_buffers() {
         if (decode_in_buf)         { ggml_backend_buffer_free(decode_in_buf);         decode_in_buf = nullptr;         decode_in_bytes = 0; }
         if (decode_bias_buf)       { ggml_backend_buffer_free(decode_bias_buf);       decode_bias_buf = nullptr;       decode_bias_bytes = 0; }
@@ -1660,6 +1818,10 @@ struct vk_tier {
         decode_in_bytes = in_need;
         decode_work_bytes = work_need;
         decode_out_bytes = out_need;
+        if (!reserve_backend_formats(int(std::max<size_t>(1, routes)))) {
+            free_decode_buffers();
+            throw std::runtime_error("Vulkan VRAM tier cannot reserve decode graph scratch");
+        }
 
         // ggml_backend_vk_host_buffer_type() pins memory on Vulkan device 0; use it for
         // zero-copy async D2H readback (and async H2D when !is_rebar) when on device 0.
@@ -1699,6 +1861,7 @@ struct vk_tier {
         if (prefill_out_buf)        { ggml_backend_buffer_free(prefill_out_buf);        prefill_out_buf = nullptr;        prefill_out_bytes = 0; }
         if (prefill_pinned_buf)     { ggml_backend_buffer_free(prefill_pinned_buf);     prefill_pinned_buf = nullptr;     prefill_pinned_bytes = 0; }
         if (prefill_transient_buf)  { ggml_backend_buffer_free(prefill_transient_buf);  prefill_transient_buf = nullptr;  prefill_transient_bytes = 0; prefill_transient_slots = 0; prefill_transient_banks = 0; prefill_transient_bank_slots = 0; }
+        release_backend_scratch();
         prefill_reserved_rows = 0;
         prefill_x_rows = 0;
         prefill_acc_rows = 0;
@@ -1755,7 +1918,48 @@ struct vk_tier {
                                   idx_need + w_need + norm_need + t_need;
 
         free_prefill_buffers();
-        make_room_for_bytes(total_need, "prefill_engine");
+
+        // Build the representative scratch graph once after freeing previous scratch so both the
+        // mandatory shortfall estimate (before work/out/in allocation) and the final graph_reserve
+        // call inspect the exact same pending scratch requirement.
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        size_t scratch_need = 0;
+        bool scratch_possible = true;
+        bool scratch_exact = true;
+        reserve_graph_bundle scratch_bundle;
+        if (backend && backend->iface.graph_reserve) {
+            bool any_usable = false;
+            for (const auto & fmt : formats) {
+                if (fmt.usable) { any_usable = true; break; }
+            }
+            if (any_usable) {
+                scratch_bundle = build_backend_formats_graph(rows);
+                if (!scratch_bundle.graph) {
+                    last_pass_fail = { SSD_RESERVE_FAIL_RESOURCE, false, 0, true };
+                    throw std::runtime_error("Vulkan VRAM tier cannot build prefill scratch sizing graph");
+                }
+                using reserve_bytes_fn = bool (*)(ggml_backend_t, ggml_cgraph * const *, int, size_t *, bool *);
+                auto get_reserve_bytes = reg
+                    ? reinterpret_cast<reserve_bytes_fn>(
+                          ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_graph_reserve_bytes"))
+                    : nullptr;
+                if (get_reserve_bytes) {
+                    ggml_cgraph * g = scratch_bundle.graph;
+                    if (!get_reserve_bytes(backend, &g, 1, &scratch_need, &scratch_exact)) {
+                        scratch_possible = false;
+                        scratch_exact = false;
+                        scratch_need = 0;
+                    }
+                } else {
+                    scratch_exact = false;
+                }
+            }
+        }
+
+        const size_t total_need_with_scratch = total_need > SIZE_MAX - scratch_need
+            ? SIZE_MAX
+            : total_need + scratch_need;
+        make_room_for_bytes(total_need_with_scratch, "prefill_engine");
 
         // Arm reclaimer around prefill buffer allocation so elastic blocks yield if needed.
         bool prev_armed = false;
@@ -1774,18 +1978,33 @@ struct vk_tier {
             }
         } guard{ this, prev_armed };
 
-        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
         auto get_fail = reg
             ? reinterpret_cast<ggml_backend_buft_get_last_alloc_failure_fn>(
                   ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME))
+            : nullptr;
+        auto get_res_fail = reg
+            ? reinterpret_cast<ggml_backend_get_last_reserve_failure_fn>(
+                  ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_GET_LAST_RESERVE_FAILURE_PROC_NAME))
+            : nullptr;
+        using buf_on_primary_fn_t = bool (*)(ggml_backend_buffer_t);
+        using scratch_on_primary_fn_t = bool (*)(ggml_backend_t);
+        auto get_buf_on_primary = reg
+            ? reinterpret_cast<buf_on_primary_fn_t>(
+                  ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_buffer_on_primary_heap"))
+            : nullptr;
+        auto get_scratch_on_primary = reg
+            ? reinterpret_cast<scratch_on_primary_fn_t>(
+                  ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_scratch_on_primary_heap"))
             : nullptr;
 
         const ssd::gpu::vk_prefill_mandatory_spec spec = {
             gpu_prefill_gather_ok, ntokens, x_rows,
             work_need, out_need, x_need, idx_need, in_need, buft_max_size,
+            scratch_need, scratch_possible, scratch_exact,
         };
         ssd::gpu::vk_prefill_mandatory_allocs<ggml_backend_buffer_t> mandatory = {};
         bool failed_input = false;
+        bool failed_scratch = false;
         const bool ok_mandatory = ssd::gpu::vk_reserve_prefill_mandatory_buffers(
             spec,
             [&](size_t bytes) -> ggml_backend_buffer_t {
@@ -1797,11 +2016,30 @@ struct vk_tier {
             [&](ggml_backend_alloc_failure_info * info) -> bool {
                 return get_fail != nullptr && get_fail(dev_buft, info);
             },
+            [&]() -> bool {
+                return !scratch_bundle.graph || reserve_backend_graph(scratch_bundle.graph);
+            },
+            [&]() {
+                release_backend_scratch();
+            },
+            [&](ggml_backend_alloc_failure_info * info) -> bool {
+                return get_res_fail != nullptr && get_res_fail(backend, info);
+            },
+            [&](ggml_backend_buffer_t buf) -> bool {
+                return !get_buf_on_primary || get_buf_on_primary(buf);
+            },
+            [&]() -> bool {
+                return !get_scratch_on_primary || get_scratch_on_primary(backend);
+            },
             mandatory,
             last_pass_fail,
-            &failed_input);
+            &failed_input,
+            &failed_scratch);
         if (!ok_mandatory) {
             free_prefill_buffers();
+            if (failed_scratch) {
+                throw std::runtime_error("Vulkan VRAM tier cannot reserve prefill graph scratch");
+            }
             throw std::runtime_error(failed_input
                 ? "Vulkan VRAM tier cannot allocate prefill input buffer"
                 : "Vulkan VRAM tier cannot allocate prefill working buffers");
@@ -1935,6 +2173,10 @@ struct vk_tier {
             ensure_device();
             backend = ggml_backend_dev_init(dev, nullptr);
             if (!backend) { throw std::runtime_error("Vulkan VRAM tier cannot open device backend"); }
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            pool_hold = reg ? reinterpret_cast<pool_hold_fn>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_pool_hold")) : nullptr;
+            if (pool_hold) { pool_hold(backend, true); }
             backend_ready = true;
             worker = std::thread([this] { worker_loop(); });
             upload_thread = std::thread([this] { upload_loop(); });
@@ -2498,7 +2740,7 @@ struct vk_tier {
             write_buffer(decode_bias_buf, 0, decode_host_bias.data(), bias_cursor);
         }
 
-        if (ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
+        if (!reserve_backend_graph(graph) || ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Vulkan VRAM tier decode graph execution failed");
         }
 
@@ -2907,7 +3149,7 @@ struct vk_tier {
 
         const auto compute_start = clock_type::now();
         if (gpu_acc_ready) {
-            if (ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
+            if (!reserve_backend_graph(graph) || ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("Vulkan VRAM tier prefill graph execution failed");
             }
             std::vector<vk_prefill_scatter_item> scatter(count);
@@ -2922,7 +3164,7 @@ struct vk_tier {
             }
             ggml_backend_synchronize(backend);
         } else {
-            if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+            if (!reserve_backend_graph(graph) || ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("Vulkan VRAM tier prefill graph execution failed");
             }
         }
@@ -5327,7 +5569,7 @@ void policy_set_miss_cost(void * p, double ram_us, double drive_us) {
 }
 void policy_set_host_demand(void *, uint64_t) {}
 void policy_set_host_floor(void *, uint64_t) {}
-int  policy_reclaim_host(void *, uint64_t) { return 1; }
+int  policy_reclaim_host(void *, uint64_t, uint64_t) { return 1; }
 uint64_t policy_host_bytes(void *) { return 0; }
 int policy_set_thread_cpus(void * p, const int * cpus, int count, char * e, size_t n) {
     auto * t = static_cast<vk_tier *>(p);
@@ -5494,7 +5736,7 @@ const ssd_vram_host_api host_table = {
     host_available, host_launch, host_costs, host_register, host_unregister, host_costs2,
 };
 const ssd_vram_policy_api policy_table = {
-    9, sizeof(ssd_vram_policy_api),
+    10, sizeof(ssd_vram_policy_api),
     policy_set_miss_cost, policy_set_host_demand, policy_set_host_floor,
     policy_reclaim_host, policy_host_bytes, policy_set_thread_cpus, policy_set_ram_holds,
     policy_set_homed_layers, policy_device_bytes, policy_release_storage, policy_set_ram_demote,

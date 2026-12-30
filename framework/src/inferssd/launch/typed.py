@@ -49,7 +49,7 @@ from inferssd.strategy.launch import DraftCandidate, DraftHead, Planned, plan
 DRAFT_ARCHITECTURES = frozenset({"hy_v4_flash", "nemochonk", "qwen4exp"})
 # The architectures with target hidden-state taps for companion paired drafters
 # (DSpark / DFlash2 / DFlash).
-PAIRED_DRAFT_ARCHITECTURES = frozenset({"qwen4exp", "muse-glimmer"})
+PAIRED_DRAFT_ARCHITECTURES = frozenset({"deepseek4", "deepseek41", "qwen4exp", "muse-glimmer"})
 
 
 def paired_draft_kind(name: str) -> Optional[str]:
@@ -96,17 +96,19 @@ def paired_drafts(s: State, model: str, os_path: ModuleType) -> list[str]:
     here = os_path.dirname(model)
     above = os_path.dirname(here)
     name = os_path.basename(model).lower()
-    found: set[str] = set()
+    found: dict[str, str] = {}
     search_dirs = dict.fromkeys(
         (
             here,
             os_path.join(here, "draft"),
             os_path.join(here, "dflash"),
+            os_path.join(here, "dspark"),
             os_path.join(here, "DSpark"),
             os_path.join(here, "DFlash2"),
             above,
             os_path.join(above, "draft"),
             os_path.join(above, "dflash"),
+            os_path.join(above, "dspark"),
             os_path.join(above, "DSpark"),
             os_path.join(above, "DFlash2"),
         )
@@ -118,8 +120,8 @@ def paired_drafts(s: State, model: str, os_path: ModuleType) -> list[str]:
             kind = paired_draft_kind(base)
             named = paired_draft_model(base)
             if kind and named and name.startswith(named + "-"):
-                found.add(path)
-    return sorted(found)
+                found.setdefault(os_path.normcase(path), path)
+    return sorted(found.values())
 
 
 def head_model(name: str) -> str:
