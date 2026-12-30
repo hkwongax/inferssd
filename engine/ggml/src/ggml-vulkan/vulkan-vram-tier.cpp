@@ -3887,8 +3887,10 @@ struct vk_tier {
                 (void) pull_urgent(seed_transient_wait_slot);
             }
             if (batch.empty()) {
-                // Size each background batch to one bounded staging submission (kVkSyncStagingMaxBytes = 16 MiB)
-                // so any expert size saturates PCIe D2H in one submit while bounding urgent preemption latency.
+                // Target kVkSyncStagingMaxBytes (16 MiB) per background batch so typical experts saturate
+                // PCIe D2H while keeping urgent slot preemption responsive between batches. Always take at
+                // least one item even when an expert exceeds 16 MiB; oversized items or smaller staging
+                // allocations still split cleanly across bounded submissions inside vk_buffer_read_batch().
                 size_t batch_bytes = 0;
                 while (!seed_demote_items.empty()) {
                     const auto & front = seed_demote_items.front();
