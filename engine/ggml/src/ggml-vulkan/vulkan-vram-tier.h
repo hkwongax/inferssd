@@ -41,6 +41,18 @@ bool vk_device_primary_heap_memory(int index, size_t * free_bytes, size_t * tota
 // Queries raw VK_EXT_memory_budget (budget, usage) for the primary discrete DEVICE_LOCAL heap.
 bool vk_device_primary_heap_budget(int index, uint64_t * budget_bytes, uint64_t * usage_bytes);
 
+struct vk_buffer_read_region {
+    ggml_backend_buffer_t buffer;
+    size_t offset;
+    void * dst;
+    size_t nbytes;
+};
+
+// Reads one or more device-buffer regions into host memory using batched transfer-queue
+// submissions through bounded staging memory (direct memcpy for UMA host-visible coherent buffers).
+// All non-empty regions must belong to the same Vulkan device and lie within their buffers.
+bool vk_buffer_read_batch(const vk_buffer_read_region * regions, size_t count);
+
 struct vk_prefill_scatter_item {
     size_t   down_offset;
     size_t   idx_offset;

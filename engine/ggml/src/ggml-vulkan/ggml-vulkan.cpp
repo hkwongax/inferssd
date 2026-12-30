@@ -863,6 +863,10 @@ struct vk_unary_mul_pipeline_state {
 
 struct vk_device_struct {
     std::recursive_mutex mutex;
+    // Protects sync_staging, device command pools, device->fence, and sparse commit binds so
+    // blocking synchronous transfers never stall fast device->mutex lookups (ggml_vk_host_get,
+    // pipeline caches). Lock order: sync_transfer_mutex -> mutex.
+    std::recursive_mutex sync_transfer_mutex;
 
     vk::PhysicalDevice physical_device;
     vk::PhysicalDeviceProperties properties;
@@ -3850,7 +3854,7 @@ static void ggml_vk_bind_sparse(vk_buffer& buf, const std::vector<vk::SparseMemo
 static bool ggml_vk_buffer_set_committed(vk_buffer& buf, size_t bytes) {
     GGML_ASSERT(buf->sparse);
     vk_device& device = buf->device;
-    std::unique_lock<std::recursive_mutex> guard(device->mutex);
+    std::unique_lock<std::recursive_mutex> guard(device->sync_transfer_mutex);
 
     const size_t block = buf->sparse_block;
     GGML_ASSERT(block > 0 && (buf->size % block) == 0);
@@ -8704,7 +8708,7 @@ static void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * 
             memcpy((uint8_t *)dst->ptr + offset + i * width, (const uint8_t *) src + i * spitch, width);
         }
     } else {
-        std::lock_guard<std::recursive_mutex> guard(dst->device->mutex);
+        std::lock_guard<std::recursive_mutex> guard(dst->device->sync_transfer_mutex);
 
         vk_buffer pinned_buf = nullptr;
         size_t pinned_offset = 0;
@@ -8831,7 +8835,7 @@ static void ggml_vk_buffer_read(vk_buffer& src, size_t offset, void * dst, size_
 
         memcpy(dst, (uint8_t *) src->ptr + offset, size);
     } else {
-        std::lock_guard<std::recursive_mutex> guard(src->device->mutex);
+        std::lock_guard<std::recursive_mutex> guard(src->device->sync_transfer_mutex);
 
         vk_buffer pinned_buf = nullptr;
         size_t pinned_offset = 0;
@@ -8888,7 +8892,7 @@ static void ggml_vk_buffer_copy_async(vk_context& ctx, vk_buffer& dst, size_t ds
 
 static void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& src, size_t src_offset, size_t size) {
     if (src->device == dst->device) {
-        std::lock_guard<std::recursive_mutex> guard(src->device->mutex);
+        std::lock_guard<std::recursive_mutex> guard(src->device->sync_transfer_mutex);
         VK_LOG_DEBUG("ggml_vk_buffer_copy(SINGLE_DEVICE, " << size << ")");
         // Copy within the device
         vk_context subctx = ggml_vk_create_temporary_context(src->device->transfer_queue.cmd_pool);
@@ -8902,7 +8906,7 @@ static void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& sr
     } else {
         VK_LOG_DEBUG("ggml_vk_buffer_copy(MULTI_DEVICE, " << size << ")");
         // Copy device to device in bounded staging chunks
-        std::scoped_lock guard(src->device->mutex, dst->device->mutex);
+        std::scoped_lock guard(src->device->sync_transfer_mutex, dst->device->sync_transfer_mutex);
         ggml_vk_ensure_sync_staging_buffer(src->device, size);
         vk_buffer & staging = src->device->sync_staging;
         const size_t staging_cap = staging->size;
@@ -8951,7 +8955,7 @@ static void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, siz
         return;
     }
 
-    std::lock_guard<std::recursive_mutex> guard(dst->device->mutex);
+    std::lock_guard<std::recursive_mutex> guard(dst->device->sync_transfer_mutex);
     vk_context subctx = ggml_vk_create_temporary_context(dst->device->transfer_queue.cmd_pool);
     ggml_vk_ctx_begin(dst->device, subctx);
     subctx->s->buffer->buf.fillBuffer(dst->buffer, offset, size, c);
@@ -11278,13 +11282,15 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
             ggml_vk_sync_buffers(ctx, subctx);
         }
     } else if (use_mask_opt) {
-        std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
-        auto &pipelines = ctx->device->pipeline_fa_mask_opt;
-        auto it = pipelines.find({Br, Bc});
-        if (it != pipelines.end()) {
-            pipeline_fa_mask_opt = it->second;
-        } else {
-            pipelines[{Br, Bc}] = pipeline_fa_mask_opt = std::make_shared<vk_pipeline_struct>();
+        {
+            std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
+            auto &pipelines = ctx->device->pipeline_fa_mask_opt;
+            auto it = pipelines.find({Br, Bc});
+            if (it != pipelines.end()) {
+                pipeline_fa_mask_opt = it->second;
+            } else {
+                pipelines[{Br, Bc}] = pipeline_fa_mask_opt = std::make_shared<vk_pipeline_struct>();
+            }
         }
         assert(pipeline_fa_mask_opt);
         ggml_pipeline_request_descriptor_sets(ctx, pipeline_fa_mask_opt, 1);
@@ -18314,9 +18320,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         compute_ctx = ctx->compute_ctx.lock();
         ggml_vk_ctx_end(compute_ctx);
 
-        ggml_vk_submit(compute_ctx, ctx->device->fence);
-        VK_CHECK(ctx->device->device.waitForFences({ ctx->device->fence }, true, UINT64_MAX), "GGML_VULKAN_PERF waitForFences");
-        ctx->device->device.resetFences({ ctx->device->fence });
+        {
+            std::lock_guard<std::recursive_mutex> guard(ctx->device->sync_transfer_mutex);
+            ggml_vk_submit(compute_ctx, ctx->device->fence);
+            VK_CHECK(ctx->device->device.waitForFences({ ctx->device->fence }, true, UINT64_MAX), "GGML_VULKAN_PERF waitForFences");
+            ctx->device->device.resetFences({ ctx->device->fence });
+        }
         ctx->compute_ctx.reset();
 
         // Get the results and pass them to the logger
@@ -20689,6 +20698,209 @@ bool vk_device_primary_heap_memory(int index, size_t * free_bytes, size_t * tota
     return true;
 }
 
+bool vk_buffer_read_batch(const vk_buffer_read_region * regions, size_t count) {
+    if (count == 0) {
+        return true;
+    }
+    if (!regions) {
+        return false;
+    }
+    const auto is_uma_direct = [](const vk_device & dev, const vk_buffer & buf) -> bool {
+        const auto needed = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+        return dev->uma && (buf->memory_property_flags & needed) == needed && buf->ptr != nullptr;
+    };
+
+    vk_device device = nullptr;
+    size_t staged_total = 0;
+    bool any_staged = false;
+    for (size_t i = 0; i < count; ++i) {
+        const auto & r = regions[i];
+        if (r.nbytes == 0) {
+            continue;
+        }
+        if (!r.buffer || !r.buffer->buft || !ggml_backend_buffer_is_vk(r.buffer) || !r.dst) {
+            return false;
+        }
+        auto * buf_ctx = static_cast<ggml_backend_vk_buffer_context *>(r.buffer->context);
+        if (!buf_ctx || !buf_ctx->dev_buffer || !buf_ctx->dev_buffer->device) {
+            return false;
+        }
+        const vk_buffer & dev_buf = buf_ctx->dev_buffer;
+        if (r.offset > dev_buf->size || r.nbytes > dev_buf->size - r.offset) {
+            return false;
+        }
+        if (!device) {
+            device = dev_buf->device;
+        } else if (dev_buf->device != device) {
+            return false;
+        }
+        if (!is_uma_direct(device, dev_buf)) {
+            any_staged = true;
+            staged_total = r.nbytes > SIZE_MAX - staged_total ? SIZE_MAX : staged_total + r.nbytes;
+        }
+    }
+    if (!device) {
+        return true;
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        const auto & r = regions[i];
+        if (r.nbytes == 0) {
+            continue;
+        }
+        auto * buf_ctx = static_cast<ggml_backend_vk_buffer_context *>(r.buffer->context);
+        const vk_buffer & dev_buf = buf_ctx->dev_buffer;
+        if (is_uma_direct(device, dev_buf)) {
+            memcpy(r.dst, static_cast<const uint8_t *>(dev_buf->ptr) + r.offset, r.nbytes);
+        }
+    }
+    if (!any_staged) {
+        return true;
+    }
+
+    struct staged_slice {
+        vk::Buffer src_buf;
+        size_t     src_off;
+        uint8_t *  dst_ptr;
+        size_t     staging_off;
+        size_t     len;
+    };
+
+    try {
+        size_t idx = 0;
+        size_t region_done = 0;
+        size_t remaining_bytes = staged_total;
+        size_t chunk_cap = kVkSyncStagingMaxBytes;
+        std::vector<staged_slice> chunk;
+        std::vector<vk::BufferCopy> copies;
+        while (idx < count) {
+            while (idx < count) {
+                const auto & r = regions[idx];
+                if (r.nbytes == 0) {
+                    ++idx;
+                    region_done = 0;
+                    continue;
+                }
+                auto * buf_ctx = static_cast<ggml_backend_vk_buffer_context *>(r.buffer->context);
+                if (is_uma_direct(device, buf_ctx->dev_buffer)) {
+                    ++idx;
+                    region_done = 0;
+                    continue;
+                }
+                break;
+            }
+            if (idx >= count) {
+                break;
+            }
+
+            // Acquire device->sync_transfer_mutex per bounded staging chunk so concurrent
+            // non-ReBAR H2D uploads can interleave between chunks, while fast device->mutex
+            // lookups (ggml_vk_host_get, pipeline caches) never block on D2H transfers.
+            std::lock_guard<std::recursive_mutex> guard(device->sync_transfer_mutex);
+            const size_t req_staging = std::min(remaining_bytes, chunk_cap);
+            ggml_vk_ensure_sync_staging_buffer(device, req_staging);
+            vk_buffer & staging = device->sync_staging;
+            if (!staging || staging->size == 0 || !staging->ptr) {
+                return false;
+            }
+            if (staging->size < req_staging) {
+                chunk_cap = staging->size;
+            }
+            const size_t staging_cap = staging->size;
+            chunk.clear();
+            size_t used = 0;
+            while (idx < count && used < staging_cap) {
+                const auto & r = regions[idx];
+                if (r.nbytes == 0) {
+                    ++idx;
+                    region_done = 0;
+                    continue;
+                }
+                auto * buf_ctx = static_cast<ggml_backend_vk_buffer_context *>(r.buffer->context);
+                const vk_buffer & dev_buf = buf_ctx->dev_buffer;
+                if (is_uma_direct(device, dev_buf)) {
+                    ++idx;
+                    region_done = 0;
+                    continue;
+                }
+                const size_t rem = r.nbytes - region_done;
+                const size_t take = std::min(rem, staging_cap - used);
+                chunk.push_back({
+                    dev_buf->buffer,
+                    r.offset + region_done,
+                    static_cast<uint8_t *>(r.dst) + region_done,
+                    used,
+                    take,
+                });
+                used += take;
+                region_done += take;
+                remaining_bytes = remaining_bytes > take ? remaining_bytes - take : 0;
+                if (region_done == r.nbytes) {
+                    ++idx;
+                    region_done = 0;
+                }
+            }
+            if (chunk.empty()) {
+                break;
+            }
+
+            vk_context subctx = ggml_vk_create_temporary_context(device->transfer_queue.cmd_pool);
+            ggml_vk_ctx_begin(device, subctx);
+            ggml_vk_sync_buffers(nullptr, subctx);
+            for (size_t s = 0; s < chunk.size(); ) {
+                const vk::Buffer src_vk = chunk[s].src_buf;
+                copies.clear();
+                while (s < chunk.size() && chunk[s].src_buf == src_vk) {
+                    copies.push_back({ chunk[s].src_off, chunk[s].staging_off, chunk[s].len });
+                    ++s;
+                }
+                subctx->s->buffer->buf.copyBuffer(src_vk, staging->buffer, copies);
+            }
+            ggml_vk_sync_host(subctx);
+            ggml_vk_ctx_end(subctx);
+
+            bool submitted = false;
+            auto cleanup_submitted = [&]() {
+                if (!submitted) {
+                    return;
+                }
+                submitted = false;
+                try {
+                    {
+                        std::lock_guard<std::mutex> qguard(queue_mutex);
+                        device->transfer_queue.queue.waitIdle();
+                    }
+                    device->device.resetFences({ device->fence });
+                    ggml_vk_queue_command_pools_cleanup(device);
+                } catch (const std::exception &) {
+                }
+            };
+            try {
+                ggml_vk_submit(subctx, device->fence);
+                submitted = true;
+                const vk::Result wait_res = device->device.waitForFences({ device->fence }, true, UINT64_MAX);
+                if (wait_res != vk::Result::eSuccess) {
+                    cleanup_submitted();
+                    return false;
+                }
+                submitted = false;
+                device->device.resetFences({ device->fence });
+                ggml_vk_queue_command_pools_cleanup(device);
+            } catch (const std::exception &) {
+                cleanup_submitted();
+                return false;
+            }
+
+            for (const auto & sl : chunk) {
+                memcpy(sl.dst_ptr, static_cast<const uint8_t *>(staging->ptr) + sl.staging_off, sl.len);
+            }
+        }
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
 bool vk_prefill_zero_async(ggml_backend_t backend, ggml_backend_buffer_t buf, size_t offset, size_t size) {
     if (!backend || !ggml_backend_is_vk(backend) || !buf || !ggml_backend_buffer_is_vk(buf)) {
         return false;
@@ -22467,7 +22679,7 @@ static void ggml_backend_vk_test_reset_sync_staging(ggml_backend_t backend) {
     ggml_vk_synchronize(ctx);
     ggml_vk_destroy_buffer(ctx->sync_staging);
     if (ctx->device) {
-        std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
+        std::lock_guard<std::recursive_mutex> guard(ctx->device->sync_transfer_mutex);
         ggml_vk_destroy_buffer(ctx->device->sync_staging);
     }
 }
@@ -22485,7 +22697,7 @@ static void ggml_backend_vk_test_get_sync_staging_stats(
     auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
     if (ctx_staging_size) { *ctx_staging_size = ctx->sync_staging ? ctx->sync_staging->size : 0; }
     if (dev_staging_size) {
-        std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
+        std::lock_guard<std::recursive_mutex> guard(ctx->device->sync_transfer_mutex);
         *dev_staging_size = ctx->device->sync_staging ? ctx->device->sync_staging->size : 0;
     }
     if (gc_contexts)   { *gc_contexts   = ctx->gc.contexts.size(); }

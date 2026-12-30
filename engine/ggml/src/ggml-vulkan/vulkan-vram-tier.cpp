@@ -215,6 +215,10 @@ struct vk_tier {
     void * ram_holds_arg = nullptr;
     ssd_vram_ram_demote_fn ram_demote = nullptr;
     void * ram_demote_arg = nullptr;
+    ssd_vram_ram_demote_begin_fn ram_demote_begin = nullptr;
+    ssd_vram_ram_demote_end_fn   ram_demote_end = nullptr;
+    void * ram_demote_async_arg = nullptr;
+    std::vector<uint8_t> pending_demotes;
     uint64_t demotions_attempted = 0, demotions_saved = 0;
 
     // Decode workspace & async worker state.
@@ -337,9 +341,9 @@ struct vk_tier {
     // while the CPU consumer calls seed_host() + seed_wait() BEFORE releasing
     // its ring slot. Sharing one thread creates a 3-way deadlock:
     // CPU (seed_wait) -> upload_thread (stage wait) -> SSD I/O (ring slot) -> CPU.
-    std::thread worker, upload_thread, seed_thread;
+    std::thread worker, upload_thread, seed_thread, demote_thread;
     std::mutex mutex;
-    std::condition_variable cv, upload_cv, seed_cv;
+    std::condition_variable cv, upload_cv, seed_cv, demote_cv;
     bool stopping = false;
     bool decode_queued = false, prefill_queued = false, done = true;
 
@@ -381,8 +385,24 @@ struct vk_tier {
         std::string error;
     } prefill_stage;
 
+    struct seed_demote_item {
+        int slot = -1;
+        slot_location loc = {};
+        const expert_format * fmt = nullptr;
+        uint64_t demote_token = 0;
+        void * demote_dst[3] = { nullptr, nullptr, nullptr };
+    };
+    std::deque<seed_demote_item> seed_demote_items;
+    std::vector<int> seed_demote_running_slots;
+    std::vector<std::pair<uint64_t, bool>> completed_seed_demotes;
+    bool seed_demote_planning = false;
+    bool seed_demote_running = false;
+    int seed_host_wait_slot = -1;
+    int seed_transient_wait_slot = -1;
+
     struct seed_job {
         int32_t request = -1;
+        int slot = -1;
         slot_location loc = {};
         const void * data[3] = {};
         const expert_format * fmt = nullptr;
@@ -401,6 +421,10 @@ struct vk_tier {
         bool started = false, completed = false, aborted = false;
         const expert_format * fmt = nullptr;
         uint8_t kind = 0;
+        uint64_t demote_token = 0;
+        void * demote_dst[3] = { nullptr, nullptr, nullptr };
+        const expert_format * demote_fmt = nullptr;
+        bool demote_ok = false;
     };
     std::deque<deferred_job> deferred;
     size_t   deferred_capacity = 32, deferred_peak = 0;
@@ -453,9 +477,12 @@ struct vk_tier {
             cv.notify_all();
             upload_cv.notify_all();
             seed_cv.notify_all();
+            demote_cv.notify_all();
             if (worker.joinable()) { worker.join(); }
             if (upload_thread.joinable()) { upload_thread.join(); }
             if (seed_thread.joinable()) { seed_thread.join(); }
+            if (demote_thread.joinable()) { demote_thread.join(); }
+            flush_seed_demotes(/*force_abort=*/true);
             report("destroy");
             free_decode_buffers();
             free_prefill_buffers();
@@ -545,6 +572,52 @@ struct vk_tier {
             if (fmt.payload[r] == 0) { continue; }
             write_buffer(loc.buffer, loc.offset + fmt.role_offset[r], data[r], fmt.payload[r]);
         }
+    }
+
+    static bool valid_demote_dst(const expert_format & fmt, void * const dst[3]) {
+        for (int r = 0; r < 3; ++r) {
+            if (fmt.payload[r] > 0 && !dst[r]) { return false; }
+        }
+        return true;
+    }
+
+    static bool read_expert_roles(const slot_location & loc, const expert_format & fmt, void * const dst[3]) {
+        if (!loc.buffer || !valid_demote_dst(fmt, dst)) { return false; }
+        vk_buffer_read_region regions[3] = {};
+        size_t n = 0;
+        for (int r = 0; r < 3; ++r) {
+            if (fmt.payload[r] == 0) { continue; }
+            regions[n++] = { loc.buffer, loc.offset + fmt.role_offset[r], dst[r], fmt.payload[r] };
+        }
+        return vk_buffer_read_batch(regions, n);
+    }
+
+    static bool run_seed_demote_batch(const std::vector<seed_demote_item> & batch) {
+        try {
+            std::vector<vk_buffer_read_region> regions;
+            regions.reserve(batch.size() * 3);
+            for (const auto & item : batch) {
+                if (!item.loc.buffer || !item.fmt || !valid_demote_dst(*item.fmt, item.demote_dst)) {
+                    return false;
+                }
+                for (int r = 0; r < 3; ++r) {
+                    if (item.fmt->payload[r] == 0) { continue; }
+                    regions.push_back({
+                        item.loc.buffer,
+                        item.loc.offset + item.fmt->role_offset[r],
+                        item.demote_dst[r],
+                        item.fmt->payload[r],
+                    });
+                }
+            }
+            return vk_buffer_read_batch(regions.data(), regions.size());
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool async_demote_enabled() const {
+        return deferred_upload && ram_demote_begin && ram_demote_end;
     }
 
     static void check_payload(const void * const * data, const expert_format & fmt, const char * refused) {
@@ -671,7 +744,8 @@ struct vk_tier {
             "evictions=%llu admitted=%llu compaction_moves=%llu resident_call_us=%.1f resident_expert_us=%.1f "
             "prefill_layers=%llu prefill_batches=%llu prefill_x_up_ms=%.1f prefill_fill_ms=%.1f "
             "prefill_comp_ms=%.1f prefill_d2h_ms=%.1f prefill_cpu_add_ms=%.1f prefill_out_add_ms=%.1f "
-            "empty_fills=%llu regrown_fills=%llu replacement_uploads=%llu demote_us=%.0f\n",
+            "empty_fills=%llu regrown_fills=%llu replacement_uploads=%llu demote_us=%.0f "
+            "demotions_attempted=%llu demotions_saved=%llu\n",
             reason, device, int(is_rebar), slot_locations.size(), blocks.size(),
             (unsigned long long) capacity_bytes, (unsigned long long) gpu_hits,
             (unsigned long long) cpu_requests, (unsigned long long) uploads,
@@ -685,7 +759,8 @@ struct vk_tier {
             prefill_d2h_us_total / 1e3, prefill_cpu_add_us_total / 1e3, prefill_out_add_us_total / 1e3,
             (unsigned long long) decode_empty_fills, (unsigned long long) decode_regrown_fills,
             (unsigned long long) decode_replacement_uploads,
-            dem_us);
+            dem_us,
+            (unsigned long long) demotions_attempted, (unsigned long long) demotions_saved);
     }
 
     // ---- Layout declaration & op support check ----
@@ -990,7 +1065,8 @@ struct vk_tier {
         std::lock_guard<std::mutex> lock(mutex);
         return (table && (table->in_flight || table->lease_generation)) ||
                !done || decode_queued || prefill_queued || prefill_launched ||
-               !upload_jobs.empty() || !seed_jobs.empty() || seed_running;
+               !upload_jobs.empty() || !seed_jobs.empty() || !seed_demote_items.empty() ||
+               seed_demote_planning || seed_running || seed_demote_running;
     }
 
     // Requires lifecycle_mutex.
@@ -1027,13 +1103,46 @@ struct vk_tier {
 
     void drain_seeds() {
         std::unique_lock<std::mutex> lock(mutex);
-        cv.wait(lock, [&] { return seed_jobs.empty() && !seed_running; });
+        cv.wait(lock, [&] {
+            return seed_demote_items.empty() && seed_jobs.empty() &&
+                   !seed_running && !seed_demote_running;
+        });
     }
 
-    // Requires lifecycle_mutex.
+    // Requires mutex.
+    bool slot_has_pending_seed_demote_locked(int slot) const {
+        if (std::find(seed_demote_running_slots.begin(), seed_demote_running_slots.end(), slot) !=
+                seed_demote_running_slots.end()) {
+            return true;
+        }
+        for (const auto & item : seed_demote_items) {
+            if (item.slot == slot) { return true; }
+        }
+        return false;
+    }
+
+    // Main-thread only; must be called with neither lifecycle_mutex nor mutex held.
+    void flush_seed_demotes(bool force_abort = false) {
+        std::vector<std::pair<uint64_t, bool>> finished;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (completed_seed_demotes.empty()) { return; }
+            finished.swap(completed_seed_demotes);
+        }
+        if (!ram_demote_end) { return; }
+        for (const auto & d : finished) {
+            const bool ok = !force_abort && d.second;
+            ram_demote_end(ram_demote_async_arg, d.first, ok ? 1 : 0);
+            if (ok) { ++demotions_saved; }
+        }
+    }
+
+    // Requires lifecycle_mutex. Never invokes ram_demote_end directly (may run under oom_reclaim_thunk);
+    // completed seed demote tokens flush on the next main-thread lifecycle call.
     void cancel_seeds(size_t first = 0) {
-        if (seeds.empty()) { return; }
         drain_seeds();
+        std::lock_guard<std::mutex> lock(mutex);
+        if (seeds.empty()) { return; }
         const auto end = std::remove_if(seeds.begin(), seeds.end(), [&](const pending_seed & s) {
             if (size_t(s.slot) < first) { return false; }
             if (table) { table->cancel_cold_prefill(size_t(s.slot), s.key); }
@@ -1045,9 +1154,10 @@ struct vk_tier {
 
     // Requires lifecycle_mutex.
     void publish_seeds() {
-        if (seeds.empty()) { return; }
         const auto start = clock_type::now();
         drain_seeds();
+        std::lock_guard<std::mutex> lock(mutex);
+        if (seeds.empty()) { return; }
         seed_wait_us += micros(start);
         size_t published = 0, cancelled = 0;
         for (const auto & s : seeds) {
@@ -1226,20 +1336,25 @@ struct vk_tier {
             std::sort(next.begin(), next.end());
             next.erase(std::unique(next.begin(), next.end()), next.end());
         }
-        std::lock_guard<std::mutex> lock(lifecycle_mutex);
-        if (next == homed_layers) { return; }
-        homed_layers = std::move(next);
-        init_deferred = false;
-        if (!table && !has_storage()) {
-            rebuild_active_priority();
-            homed_dirty = false;
-            return;
+        bool released = false;
+        {
+            std::lock_guard<std::mutex> lock(lifecycle_mutex);
+            if (next == homed_layers) { return; }
+            homed_layers = std::move(next);
+            init_deferred = false;
+            if (!table && !has_storage()) {
+                rebuild_active_priority();
+                homed_dirty = false;
+                return;
+            }
+            if (!quiescent() || !deferred_empty()) {
+                homed_dirty = true;
+                return;
+            }
+            release_table_locked();
+            released = true;
         }
-        if (!quiescent() || !deferred_empty()) {
-            homed_dirty = true;
-            return;
-        }
-        release_table_locked();
+        if (released) { flush_seed_demotes(); }
     }
 
     int reclaim_one(size_t requested, size_t * freed) {
@@ -1808,6 +1923,9 @@ struct vk_tier {
         if (seed_thread.joinable()) {
             (void) ssd::platform::pin_thread(seed_thread.native_handle(), thread_cpus);
         }
+        if (demote_thread.joinable()) {
+            (void) ssd::platform::pin_thread(demote_thread.native_handle(), thread_cpus);
+        }
     }
 
     void initialize_format(int32_t layer, bool allocate_cache = true) {
@@ -1821,6 +1939,7 @@ struct vk_tier {
             worker = std::thread([this] { worker_loop(); });
             upload_thread = std::thread([this] { upload_loop(); });
             seed_thread = std::thread([this] { seed_loop(); });
+            demote_thread = std::thread([this] { demote_loop(); });
             place_threads();
         }
         if (table) { return; }
@@ -2960,20 +3079,41 @@ struct vk_tier {
             const int32_t req = item.request_index;
             if (err_out.empty() && !req_rows[size_t(req)].empty()) {
                 try {
-                    pending_seed * seed = nullptr;
+                    int seed_slot = -1;
+                    slot_location target = {};
                     {
-                        std::lock_guard<std::mutex> lock(mutex);
-                        seed = sink_seed(req);
+                        std::unique_lock<std::mutex> lock(mutex);
+                        pending_seed * seed = sink_seed(req);
+                        if (seed) {
+                            seed_slot = seed->slot;
+                            if (slot_has_pending_seed_demote_locked(seed_slot)) {
+                                struct wait_slot_guard {
+                                    int * slot_ptr;
+                                    ~wait_slot_guard() { *slot_ptr = -1; }
+                                } wguard{ &seed_transient_wait_slot };
+                                seed_transient_wait_slot = seed_slot;
+                                demote_cv.notify_one();
+                                cv.wait(lock, [&] {
+                                    return stopping || !slot_has_pending_seed_demote_locked(seed_slot);
+                                });
+                            }
+                            if (stopping) { break; }
+                            target = slot_locations.at(size_t(seed_slot));
+                        } else {
+                            target = slot_location{ prefill_transient_buf, (bank_base_slot + k) * stride };
+                        }
                     }
-                    const slot_location target = seed
-                        ? slot_locations.at(size_t(seed->slot))
-                        : slot_location{ prefill_transient_buf, (bank_base_slot + k) * stride };
                     const auto up_start = clock_type::now();
                     upload_roles(target, fmt, item.role);
                     const double up_us = micros(up_start);
-                    if (seed) {
+                    if (seed_slot >= 0) {
                         std::lock_guard<std::mutex> lock(mutex);
-                        seed->roles = 7;
+                        for (auto it = seeds.rbegin(); it != seeds.rend(); ++it) {
+                            if (it->slot == seed_slot) {
+                                it->roles = 7;
+                                break;
+                            }
+                        }
                         seed_copies += uint64_t((fmt.payload[0] != 0) + (fmt.payload[1] != 0) + (fmt.payload[2] != 0));
                         seed_bytes += expert_moved;
                     }
@@ -3415,17 +3555,29 @@ struct vk_tier {
                 const void * data[3] = { next_deferred->data[0], next_deferred->data[1], next_deferred->data[2] };
                 const expert_format * fmt = next_deferred->fmt;
                 const uint8_t kind = next_deferred->kind;
+                const uint64_t demote_token = next_deferred->demote_token;
+                void * const demote_dst[3] = {
+                    next_deferred->demote_dst[0], next_deferred->demote_dst[1], next_deferred->demote_dst[2]
+                };
+                const expert_format * const demote_fmt = next_deferred->demote_fmt;
                 lock.unlock();
 
                 std::string err;
-                double us = 0.0;
+                double us = 0.0, demote_us = 0.0;
+                bool demote_ok = false;
                 const size_t bytes = moved_bytes(*fmt);
                 try {
+                    if (demote_token && demote_fmt) {
+                        const auto d_start = clock_type::now();
+                        demote_ok = read_expert_roles(loc, *demote_fmt, demote_dst);
+                        demote_us = micros(d_start);
+                    }
                     const auto start = clock_type::now();
                     upload_roles(loc, *fmt, data);
                     us = micros(start);
                 } catch (const std::exception & e) {
                     err = e.what();
+                    demote_ok = false;
                 }
 
                 lock.lock();
@@ -3442,25 +3594,134 @@ struct vk_tier {
                         ? 0.9 * upload_us_per_expert + 0.1 * us
                         : us;
                     pageable_copies.add(double(bytes) / 1e6, us);
+                    if (demote_token && demote_ok) {
+                        demote_copies.add(1.0, demote_us);
+                        demote_us_per_expert = demote_copies.rate();
+                    }
                 }
                 for (auto & d : deferred) {
-                    if (d.id == id) { d.completed = true; break; }
+                    if (d.id == id) {
+                        d.completed = true;
+                        d.demote_ok = demote_ok;
+                        break;
+                    }
                 }
                 cv.notify_all();
             }
         }
     }
 
-    // Dedicated host-seed uploader: never calls item.stage(..., 0) or waits on
-    // worker/upload_thread, guaranteeing bounded progress for CPU seed_wait().
+    // Dedicated prefill seed-demotion worker: drains seed_demote_items via batched
+    // transfer-queue D2H without blocking host-seed H2D uploads on seed_thread.
+    // Never waits on worker, upload_thread, seed_thread, or item.stage(...).
+    void demote_loop() {
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            demote_cv.wait(lock, [&] {
+                return stopping || !seed_demote_items.empty();
+            });
+            if (stopping) {
+                while (!seed_demote_items.empty()) {
+                    if (seed_demote_items.front().demote_token) {
+                        completed_seed_demotes.emplace_back(seed_demote_items.front().demote_token, false);
+                    }
+                    seed_demote_items.pop_front();
+                }
+                cv.notify_all();
+                return;
+            }
+
+            std::vector<seed_demote_item> batch;
+            const auto pull_urgent = [&](int slot) -> bool {
+                if (slot < 0) { return false; }
+                auto it = std::find_if(seed_demote_items.begin(), seed_demote_items.end(),
+                    [&](const seed_demote_item & item) { return item.slot == slot; });
+                if (it == seed_demote_items.end()) { return false; }
+                batch.push_back(*it);
+                seed_demote_items.erase(it);
+                return true;
+            };
+            if (!pull_urgent(seed_host_wait_slot)) {
+                (void) pull_urgent(seed_transient_wait_slot);
+            }
+            if (batch.empty()) {
+                // Size each background batch to one bounded staging submission (kVkSyncStagingMaxBytes = 16 MiB)
+                // so any expert size saturates PCIe D2H in one submit while bounding urgent preemption latency.
+                size_t batch_bytes = 0;
+                while (!seed_demote_items.empty()) {
+                    const auto & front = seed_demote_items.front();
+                    const size_t item_bytes = front.fmt ? moved_bytes(*front.fmt) : 0;
+                    if (!batch.empty() && batch_bytes + item_bytes > kVkSyncStagingMaxBytes) {
+                        break;
+                    }
+                    batch.push_back(front);
+                    seed_demote_items.pop_front();
+                    batch_bytes += item_bytes;
+                }
+            }
+
+            seed_demote_running_slots.clear();
+            seed_demote_running_slots.reserve(batch.size());
+            for (const auto & item : batch) {
+                seed_demote_running_slots.push_back(item.slot);
+            }
+            seed_demote_running = true;
+            lock.unlock();
+
+            const auto start = clock_type::now();
+            const bool ok = run_seed_demote_batch(batch);
+            const double batch_us = micros(start);
+
+            lock.lock();
+            seed_demote_running_slots.clear();
+            for (const auto & item : batch) {
+                if (item.demote_token) {
+                    completed_seed_demotes.emplace_back(item.demote_token, ok);
+                }
+            }
+            if (ok && !batch.empty()) {
+                demote_copies.add(double(batch.size()), batch_us);
+                demote_us_per_expert = demote_copies.rate();
+            }
+            seed_demote_running = false;
+            cv.notify_all();
+        }
+    }
+
+    // Dedicated host-seed uploader: overlaps CPU seed_host H2D uploads with CPU expert
+    // compute without waiting behind unrelated victim D2H batches on demote_thread.
     void seed_loop() {
         std::unique_lock<std::mutex> lock(mutex);
         for (;;) {
-            seed_cv.wait(lock, [&] { return stopping || !seed_jobs.empty(); });
-            if (stopping) { return; }
+            seed_cv.wait(lock, [&] {
+                return stopping || !seed_jobs.empty();
+            });
+            if (stopping) {
+                cv.notify_all();
+                return;
+            }
             seed_job sj = seed_jobs.front();
             seed_jobs.pop_front();
             seed_running = true;
+            if (slot_has_pending_seed_demote_locked(sj.slot)) {
+                struct wait_slot_guard {
+                    int * slot_ptr;
+                    ~wait_slot_guard() { *slot_ptr = -1; }
+                } wguard{ &seed_host_wait_slot };
+                seed_host_wait_slot = sj.slot;
+                demote_cv.notify_one();
+                cv.wait(lock, [&] {
+                    return stopping || !slot_has_pending_seed_demote_locked(sj.slot);
+                });
+                if (stopping) {
+                    if (sj.request >= 0 && size_t(sj.request) < sink_seed_pending.size()) {
+                        sink_seed_pending[size_t(sj.request)] = 0;
+                    }
+                    seed_running = false;
+                    cv.notify_all();
+                    return;
+                }
+            }
             lock.unlock();
 
             std::string err;
@@ -3497,7 +3758,7 @@ struct vk_tier {
         table->ram_saving = ram_save;
         table->drive_saving = drv_save;
         table->candidate_saving = r_us > 0.0 ? ram_save : drv_save;
-        table->demote_cost = (ram_demote && dem_us > 0.0) ? dem_us : 0.0;
+        table->demote_cost = (!async_demote_enabled() && ram_demote && dem_us > 0.0) ? dem_us : 0.0;
         ++admission_updates;
     }
 
@@ -3519,17 +3780,11 @@ struct vk_tier {
         } ctx{ this, size_t(slot), vf };
         auto copy_d2h = [](void * arg, void * up, void * gate, void * down) -> int {
             auto * c = static_cast<copy_ctx *>(arg);
-            if (!up || (!c->fmt->ungated && !gate) || !down) { return 0; }
             void * dst[3] = { up, gate, down };
             try {
                 if (c->slot >= c->self->slot_locations.size()) { return 0; }
                 const slot_location & loc = c->self->slot_locations[c->slot];
-                if (!loc.buffer) { return 0; }
-                for (int r = 0; r < 3; ++r) {
-                    if (c->fmt->payload[r] == 0) { continue; }
-                    read_buffer(loc.buffer, loc.offset + c->fmt->role_offset[r], dst[r], c->fmt->payload[r]);
-                }
-                return 1;
+                return read_expert_roles(loc, *c->fmt, dst) ? 1 : 0;
             } catch (...) { return 0; }
         };
         const auto start = clock_type::now();
@@ -3546,11 +3801,19 @@ struct vk_tier {
     }
 
     void plan_sink_seeds(const ssd_vram_request * r, int count, const std::vector<int32_t> & routes) {
+        flush_seed_demotes();
         sink_seed_slot.assign(size_t(count), -1);
         sink_seed_pending.assign(size_t(count), 0);
         if (!count || routes.size() != size_t(count) || !table) { return; }
-        struct seed_demotion { int slot; ssd_vram_request victim; };
+        struct seed_demotion {
+            int slot;
+            slot_location loc;
+            const expert_format * fmt;
+            ssd_vram_request victim;
+        };
         std::vector<seed_demotion> demotions;
+        const bool want_async_demote = async_demote_enabled();
+        bool planning_active = false;
         {
             std::lock_guard<std::mutex> lock(lifecycle_mutex);
             const int layer = r[0].layer;
@@ -3575,15 +3838,134 @@ struct vk_tier {
             const uint64_t xfer_bytes = lf ? uint64_t(moved_bytes(*lf)) : uint64_t(class_bytes[cls]);
             const auto planned = table->plan_layer_seeds(
                 r, routes.data(), size_t(count), left, total_class, prompt_count > 1, xfer_bytes, seed_swap_bytes_used);
+            std::lock_guard<std::mutex> state_lock(mutex);
             for (const auto & p : planned) {
                 seeds.push_back({ p.slot, r[size_t(p.request_index)], 0 });
                 sink_seed_slot[size_t(p.request_index)] = p.slot;
                 if (p.swapped) { ++seeds_swapped; }
-                if (p.has_evicted) { demotions.push_back({ p.slot, p.evicted }); }
+                if (p.has_evicted && size_t(p.slot) < slot_locations.size()) {
+                    demotions.push_back({
+                        p.slot, slot_locations[size_t(p.slot)],
+                        format_of(p.evicted.layer), p.evicted
+                    });
+                }
             }
             seeds_planned += planned.size();
+            if (!demotions.empty() && (want_async_demote || ram_demote)) {
+                seed_demote_planning = true;
+                planning_active = true;
+            }
         }
-        for (const auto & d : demotions) { demote_victim(d.slot, d.victim, nullptr); }
+        struct planning_guard {
+            vk_tier * self;
+            bool active;
+            void release_now() {
+                if (!active) { return; }
+                {
+                    std::lock_guard<std::mutex> lock(self->mutex);
+                    self->seed_demote_planning = false;
+                }
+                self->cv.notify_all();
+                active = false;
+            }
+            ~planning_guard() { release_now(); }
+        } guard{ this, planning_active };
+
+        if (demotions.empty()) { return; }
+        if (!want_async_demote) {
+            for (const auto & d : demotions) { demote_victim(d.slot, d.victim, nullptr); }
+            return;
+        }
+
+        std::vector<seed_demote_item> async_batch;
+        async_batch.reserve(demotions.size());
+        uint64_t pending_tok = 0;
+        try {
+            for (const auto & d : demotions) {
+                if (poisoned || !d.fmt || !d.loc.buffer) { continue; }
+                if (ram_holds && ram_holds(ram_holds_arg, d.victim.layer, d.victim.expert)) { continue; }
+                bool match = true;
+                for (int role = 0; role < 3; ++role) {
+                    if (d.victim.role[role].bytes != d.fmt->payload[role]) { match = false; break; }
+                }
+                if (!match) { continue; }
+                void * dst[3] = { nullptr, nullptr, nullptr };
+                pending_tok = ram_demote_begin(ram_demote_async_arg, &d.victim, dst);
+                if (pending_tok != 0) {
+                    if (!valid_demote_dst(*d.fmt, dst)) {
+                        const uint64_t bad_tok = pending_tok;
+                        pending_tok = 0;
+                        ram_demote_end(ram_demote_async_arg, bad_tok, 0);
+                        if (ram_demote) { demote_victim(d.slot, d.victim, nullptr); }
+                        continue;
+                    }
+                    ++demotions_attempted;
+                    async_batch.push_back({ d.slot, d.loc, d.fmt, pending_tok, { dst[0], dst[1], dst[2] } });
+                    pending_tok = 0;
+                } else if (ram_demote) {
+                    demote_victim(d.slot, d.victim, nullptr);
+                }
+            }
+            if (!async_batch.empty()) {
+                bool run_inline = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (demote_thread.joinable()) {
+                        const size_t prev_size = seed_demote_items.size();
+                        try {
+                            for (const auto & item : async_batch) {
+                                seed_demote_items.push_back(item);
+                            }
+                        } catch (...) {
+                            seed_demote_items.resize(prev_size);
+                            throw;
+                        }
+                        async_batch.clear();
+                        seed_demote_planning = false;
+                        guard.active = false;
+                    } else {
+                        run_inline = true;
+                    }
+                }
+                if (!run_inline) {
+                    demote_cv.notify_one();
+                } else {
+                    const auto start = clock_type::now();
+                    const bool ok = run_seed_demote_batch(async_batch);
+                    const double batch_us = micros(start);
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        completed_seed_demotes.reserve(completed_seed_demotes.size() + async_batch.size());
+                        for (const auto & item : async_batch) {
+                            if (item.demote_token) {
+                                completed_seed_demotes.emplace_back(item.demote_token, ok);
+                            }
+                        }
+                        if (ok) {
+                            demote_copies.add(double(async_batch.size()), batch_us);
+                            demote_us_per_expert = demote_copies.rate();
+                        }
+                        async_batch.clear();
+                        seed_demote_planning = false;
+                        guard.active = false;
+                    }
+                    cv.notify_all();
+                    flush_seed_demotes();
+                }
+            }
+        } catch (...) {
+            if (pending_tok && ram_demote_end) {
+                ram_demote_end(ram_demote_async_arg, pending_tok, 0);
+            }
+            if (ram_demote_end) {
+                for (const auto & item : async_batch) {
+                    if (item.demote_token) {
+                        ram_demote_end(ram_demote_async_arg, item.demote_token, 0);
+                    }
+                }
+            }
+            throw;
+        }
     }
 
     pending_seed * sink_seed(int32_t request) {
@@ -3607,7 +3989,7 @@ struct vk_tier {
             if (!s) { return; }
             if (!failure.empty()) { throw std::runtime_error(failure); }
             sink_seed_pending[size_t(request)] = 1;
-            seed_jobs.push_back({ request, slot_locations.at(size_t(s->slot)), { data[0], data[1], data[2] }, &fmt });
+            seed_jobs.push_back({ request, s->slot, slot_locations.at(size_t(s->slot)), { data[0], data[1], data[2] }, &fmt });
             s->roles = 7;
             seed_copies += uint64_t((fmt.payload[0] != 0) + (fmt.payload[1] != 0) + (fmt.payload[2] != 0));
             seed_bytes += moved_bytes(fmt);
@@ -3616,10 +3998,12 @@ struct vk_tier {
     }
 
     void wait_host_seed(int32_t request) {
-        if (request < 0 || size_t(request) >= sink_seed_pending.size()) { return; }
-        std::unique_lock<std::mutex> lock(mutex);
-        cv.wait(lock, [&] { return !sink_seed_pending[size_t(request)] || stopping; });
-        if (!failure.empty()) { throw std::runtime_error(failure); }
+        if (request >= 0 && size_t(request) < sink_seed_pending.size()) {
+            std::unique_lock<std::mutex> lock(mutex);
+            cv.wait(lock, [&] { return !sink_seed_pending[size_t(request)] || stopping; });
+            if (!failure.empty()) { throw std::runtime_error(failure); }
+        }
+        flush_seed_demotes();
     }
 
     // ---- Public Tier Lifecycle & ABI Methods ----
@@ -3699,41 +4083,46 @@ struct vk_tier {
             prefill_transient_phase = false;
             prompt_open = false;
             drain();
+            drain_seeds();
             free_prefill_buffers();
         }
-        std::lock_guard<std::mutex> lock(lifecycle_mutex);
-        reclaimer_armed = false;
-        init_deferred = false;
-        if (decode && table) { publish_seeds(); }
-        if (!elastic_active) { return; }
-        if (decode) { clear_uncredited_reclaim(); }
-        if (decode && adopt_next_decode && !have_token) { decode_growth_done = false; }
-        if (decode && !decode_growth_done) {
-            grow_decode_locked();
-        } else {
-            // Demand-driven reclaims during prefill graph reservation or per-layer Vulkan
-            // scratch/pipeline growth can drop free VRAM below watermark_low_mib, causing
-            // WDDM/RADV to page compute buffers into host memory. Restore prefill headroom
-            // before prefill compute runs while crediting already-released uncredited bytes.
-            if (!decode && watermark && quiescent()) {
-                reclaim_to_effective_floor(prefill_headroom_bytes(), "prefill_headroom");
+        {
+            std::lock_guard<std::mutex> lock(lifecycle_mutex);
+            reclaimer_armed = false;
+            init_deferred = false;
+            if (decode && table) { publish_seeds(); }
+            if (elastic_active) {
+                if (decode) { clear_uncredited_reclaim(); }
+                if (decode && adopt_next_decode && !have_token) { decode_growth_done = false; }
+                if (decode && !decode_growth_done) {
+                    grow_decode_locked();
+                } else {
+                    // Demand-driven reclaims during prefill graph reservation or per-layer Vulkan
+                    // scratch/pipeline growth can drop free VRAM below watermark_low_mib, causing
+                    // WDDM/RADV to page compute buffers into host memory. Restore prefill headroom
+                    // before prefill compute runs while crediting already-released uncredited bytes.
+                    if (!decode && watermark && quiescent()) {
+                        reclaim_to_effective_floor(prefill_headroom_bytes(), "prefill_headroom");
+                    }
+                    size_t free_bytes = 0, total = 0;
+                    mem_info(&free_bytes, &total);
+                    GGML_LOG_INFO("[ssd_vram_elastic] event=prefill_disarmed generation=%llu policy=%s "
+                        "free_before=%zu free_after=%zu slots_before=%zu slots_after=%zu "
+                        "actual_reactive_blocks=%llu base_blocks_reclaimed=%llu allocation_retries=%llu blocks=%zu\n",
+                        (unsigned long long) phase_generation, elastic_demand_reclaim ? "demand" : "base",
+                        phase_free_before, free_bytes, phase_slots_before, slot_locations.size(),
+                        (unsigned long long) (reactive_blocks - phase_reactive_start),
+                        (unsigned long long) (base_blocks_reclaimed - phase_base_reclaimed_start),
+                        (unsigned long long) phase_reclaim_requests, blocks.size());
+                }
             }
-            size_t free_bytes = 0, total = 0;
-            mem_info(&free_bytes, &total);
-            GGML_LOG_INFO("[ssd_vram_elastic] event=prefill_disarmed generation=%llu policy=%s "
-                "free_before=%zu free_after=%zu slots_before=%zu slots_after=%zu "
-                "actual_reactive_blocks=%llu base_blocks_reclaimed=%llu allocation_retries=%llu blocks=%zu\n",
-                (unsigned long long) phase_generation, elastic_demand_reclaim ? "demand" : "base",
-                phase_free_before, free_bytes, phase_slots_before, slot_locations.size(),
-                (unsigned long long) (reactive_blocks - phase_reactive_start),
-                (unsigned long long) (base_blocks_reclaimed - phase_base_reclaimed_start),
-                (unsigned long long) phase_reclaim_requests, blocks.size());
         }
+        flush_seed_demotes();
     }
 
     // Gives back the storage, the table and the phase. The caller leases the RAM source of each deferred upload until
     // collect returns it, so the ones it has not collected stay for collect, their copies done, as aborted.
-    void release() {
+    void release(bool abort_seed_demotes = false) {
         drain();
         drain_deferred();
         drain_seeds();
@@ -3749,6 +4138,7 @@ struct vk_tier {
             prefill_launched = false;
             decode_launched = false;
         }
+        pending_demotes.clear();
         {
             std::lock_guard<std::mutex> lock(lifecycle_mutex);
             reclaimer_armed = false;
@@ -3776,6 +4166,7 @@ struct vk_tier {
             settle_free = SIZE_MAX;
             init_deferred = false;
         }
+        flush_seed_demotes(abort_seed_demotes);
         capacity_bytes = 0;
         have_token = false;
         failure.clear();
@@ -3801,11 +4192,23 @@ struct vk_tier {
     }
 
     // release for a caller that takes all its RAM sources back with the call (cancel, destroy, a failed collect):
-    // collect has nothing left to return.
+    // collect has nothing left to return, and uncollected async demotions are rolled back.
     void cancel() {
-        release();
-        std::lock_guard<std::mutex> lock(mutex);
-        deferred.clear();
+        release(/*abort_seed_demotes=*/true);
+        std::vector<uint64_t> leftover_demotes;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (const auto & d : deferred) {
+                if (d.demote_token) { leftover_demotes.push_back(d.demote_token); }
+            }
+            deferred.clear();
+        }
+        if (ram_demote_end) {
+            for (uint64_t tok : leftover_demotes) {
+                ram_demote_end(ram_demote_async_arg, tok, 0);
+            }
+        }
+        flush_seed_demotes(/*force_abort=*/true);
     }
 
     void begin(uint64_t e, uint64_t t, bool decode) {
@@ -3817,12 +4220,21 @@ struct vk_tier {
         if (homed_dirty && table) {
             drain();
             drain_deferred();
-            std::lock_guard<std::mutex> lock(lifecycle_mutex);
-            if (homed_dirty && quiescent() && deferred_empty()) { release_table_locked(); }
+            drain_seeds();
+            bool released = false;
+            {
+                std::lock_guard<std::mutex> lock(lifecycle_mutex);
+                if (homed_dirty && quiescent() && deferred_empty()) {
+                    release_table_locked();
+                    released = true;
+                }
+            }
+            if (released) { flush_seed_demotes(); }
         }
         if (!decode && keep_across_requests && (has_storage() || has_prefill_storage())) {
             drain();
             drain_deferred();
+            drain_seeds();
             if (failure.empty()) {
                 have_token = false;
                 active = false;
@@ -3831,6 +4243,7 @@ struct vk_tier {
                     publish_seeds();
                     if (new_prompt) { seeds_released += table->release_unused_seeds(); }
                 }
+                flush_seed_demotes();
                 if (elastic_active && growth_deferred && settled) {
                     std::lock_guard<std::mutex> lock(lifecycle_mutex);
                     grow_decode_locked();
@@ -3840,7 +4253,7 @@ struct vk_tier {
                 return;
             }
             report("phase_release");
-            release();
+            release(/*abort_seed_demotes=*/true);
         }
         if (decode && adopt_next_decode && has_storage() && !have_token) {
             arena_epoch = e;
@@ -3849,10 +4262,11 @@ struct vk_tier {
             if (has_storage()) { report("phase_release"); }
             release();
         }
-        if (decode && table && !seeds.empty()) {
+        if (decode && table) {
             std::lock_guard<std::mutex> lock(lifecycle_mutex);
             publish_seeds();
         }
+        flush_seed_demotes();
         const bool next_token = decode && (!have_token || epoch != e || token != t);
         if (next_token) {
             if (table) { table->next_token(); }
@@ -3878,8 +4292,15 @@ struct vk_tier {
         if (!active || !count) { return; }
         if (is_homed(r[0].layer) || !layer_usable(r[0].layer)) { cpu_requests += size_t(count); return; }
         if (homed_dirty && table) {
-            std::lock_guard<std::mutex> lock(lifecycle_mutex);
-            if (homed_dirty && quiescent() && deferred_empty()) { release_table_locked(); }
+            bool released = false;
+            {
+                std::lock_guard<std::mutex> lock(lifecycle_mutex);
+                if (homed_dirty && quiescent() && deferred_empty()) {
+                    release_table_locked();
+                    released = true;
+                }
+            }
+            if (released) { flush_seed_demotes(); }
         }
         initialize_format(r[0].layer, true);
         if (!table || size_t(r[0].layer) >= table->layers.size()) { cpu_requests += size_t(count); return; }
@@ -3904,11 +4325,15 @@ struct vk_tier {
                     (size_t(slot) < slot_is_regrown.size() && slot_is_regrown[size_t(slot)]) ? 2 : 1;
             }
         }
-        if (ram_demote) {
+        pending_demotes.assign(table->admissions.size(), 0);
+        const bool async_demote = async_demote_enabled();
+        if (ram_demote || async_demote) {
             bool demoted = false;
             for (size_t j = 0; j < table->admissions.size(); ++j) {
                 if (table->admissions[j] >= 0 && j < table->has_evicted.size() && table->has_evicted[j]) {
-                    if (demote_victim(table->admissions[j], table->evicted[j], &r[j])) {
+                    if (async_demote) {
+                        pending_demotes[j] = 1;
+                    } else if (ram_demote && demote_victim(table->admissions[j], table->evicted[j], &r[j])) {
                         demoted = true;
                     }
                 }
@@ -4041,6 +4466,10 @@ struct vk_tier {
                 continue;
             }
             check_payload(data, now(), "invalid Vulkan VRAM admission source");
+            if (j < pending_demotes.size() && pending_demotes[j]) {
+                pending_demotes[j] = 0;
+                if (ram_demote) { demote_victim(slot, table->evicted[j], &r); }
+            }
             const uint8_t kind = j < prepare_admission_kind.size() ? prepare_admission_kind[j] : 0;
             if (size_t(slot) < slot_is_regrown.size()) { slot_is_regrown[size_t(slot)] = 0; }
             upload_job job{ j, slot, slot_locations.at(size_t(slot)), { data[0], data[1], data[2] }, borrow, &now(),
@@ -4103,6 +4532,13 @@ struct vk_tier {
             decode_launched = false;
         }
         decode_groups.clear();
+        for (size_t j = 0; j < pending_demotes.size() && j < table->admissions.size(); ++j) {
+            if (pending_demotes[j] && table->admissions[j] >= 0) {
+                pending_demotes[j] = 0;
+                if (ram_demote) { demote_victim(table->admissions[j], table->evicted[j], nullptr); }
+            }
+        }
+        pending_demotes.clear();
         table->finish();
     }
 
@@ -4417,6 +4853,7 @@ struct vk_tier {
             prefill_launched = false;
         }
         drain_seeds();
+        flush_seed_demotes();
         prefill_live = false;
         prefill_input_in_pinned = false;
         prefill_used_gpu_acc = false;
@@ -4433,16 +4870,18 @@ struct vk_tier {
     }
 
     void cancel_prefill() {
+        drain();
+        drain_seeds();
         {
             std::lock_guard<std::mutex> lock(lifecycle_mutex);
             cancel_seeds();
         }
+        flush_seed_demotes();
         if (!prefill_live) {
             sink_seed_slot.clear();
             sink_seed_pending.clear();
             return;
         }
-        drain();
         {
             std::lock_guard<std::mutex> lock(mutex);
             prefill_launched = false;
@@ -4478,7 +4917,40 @@ struct vk_tier {
                 continue;
             }
             check_payload(data, now(), "invalid deferred Vulkan VRAM admission source");
-            {
+            uint64_t demote_token = 0;
+            void * demote_dst[3] = { nullptr, nullptr, nullptr };
+            const expert_format * demote_fmt = nullptr;
+            if (j < pending_demotes.size() && pending_demotes[j]) {
+                pending_demotes[j] = 0;
+                const ssd_vram_request & victim = table->evicted[j];
+                if (!poisoned && !(ram_holds && ram_holds(ram_holds_arg, victim.layer, victim.expert))) {
+                    const expert_format * vf = format_of(victim.layer);
+                    bool match = vf != nullptr;
+                    if (match) {
+                        for (int role = 0; role < 3; ++role) {
+                            if (victim.role[role].bytes != vf->payload[role]) { match = false; break; }
+                        }
+                    }
+                    if (match && ram_demote_begin && ram_demote_end) {
+                        const uint64_t tok = ram_demote_begin(ram_demote_async_arg, &victim, demote_dst);
+                        if (tok) {
+                            if (valid_demote_dst(*vf, demote_dst)) {
+                                ++demotions_attempted;
+                                demote_token = tok;
+                                demote_fmt = vf;
+                            } else {
+                                ram_demote_end(ram_demote_async_arg, tok, 0);
+                                if (ram_demote) { demote_victim(slot, victim, &r); }
+                            }
+                        } else if (ram_demote) {
+                            demote_victim(slot, victim, &r);
+                        }
+                    } else if (match && ram_demote) {
+                        demote_victim(slot, victim, &r);
+                    }
+                }
+            }
+            try {
                 std::unique_lock<std::mutex> lock(mutex);
                 if (!failure.empty()) { throw std::runtime_error(failure); }
                 const auto copying = [&] {
@@ -4497,10 +4969,16 @@ struct vk_tier {
                 if (size_t(slot) < slot_is_regrown.size()) { slot_is_regrown[size_t(slot)] = 0; }
                 deferred.push_back({
                     ++deferred_sequence, slot, slot_locations.at(size_t(slot)), table->requests[j],
-                    { data[0], data[1], data[2] }, false, false, false, &now(), kind
+                    { data[0], data[1], data[2] }, false, false, false, &now(), kind,
+                    demote_token, { demote_dst[0], demote_dst[1], demote_dst[2] }, demote_fmt, false
                 });
                 ++deferred_uploads;
                 deferred_peak = std::max(deferred_peak, deferred.size());
+            } catch (...) {
+                if (demote_token && ram_demote_end) {
+                    ram_demote_end(ram_demote_async_arg, demote_token, 0);
+                }
+                throw;
             }
             upload_cv.notify_one();
             *queued = 1;
@@ -4519,34 +4997,56 @@ struct vk_tier {
             if (wait_layer == SSD_VRAM_COLLECT_IF_IDLE) { return; }
             throw std::runtime_error("deferred Vulkan VRAM collect inside a layer or residency lease");
         }
-        std::unique_lock<std::mutex> lock(mutex);
-        const auto copying = [&] {
-            return std::any_of(deferred.begin(), deferred.end(), [&](const deferred_job & d) {
-                return !d.completed && (wait_layer == SSD_VRAM_COLLECT_ALL || d.key.layer == wait_layer);
-            });
-        };
-        if ((wait_layer >= 0 || wait_layer == SSD_VRAM_COLLECT_ALL) && copying()) {
-            ++deferred_layer_waits;
-            const auto wait_start = clock_type::now();
-            cv.wait(lock, [&] { return !copying(); });
-            deferred_wait_us += micros(wait_start);
-        }
-        if (!failure.empty()) { throw std::runtime_error(failure); }
-        for (auto it = deferred.begin(); it != deferred.end() && *count < capacity;) {
-            if (!it->completed) { ++it; continue; }
-            if (!it->aborted) {
-                if (!table) { throw std::runtime_error("deferred Vulkan VRAM upload without a slot table"); }
-                table->publish_upload(size_t(it->slot), it->key);
-                ++deferred_published;
+        std::vector<std::pair<uint64_t, bool>> finished_demotes;
+        struct demote_rollback_guard {
+            vk_tier * self;
+            std::vector<std::pair<uint64_t, bool>> * items;
+            bool armed = true;
+            ~demote_rollback_guard() {
+                if (!armed || !self->ram_demote_end) { return; }
+                for (const auto & d : *items) {
+                    self->ram_demote_end(self->ram_demote_async_arg, d.first, 0);
+                }
             }
-            aborted[*count] = it->aborted ? 1 : 0;
-            out[(*count)++] = it->key;
-            it = deferred.erase(it);
+        } rollback{ this, &finished_demotes, true };
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            const auto copying = [&] {
+                return std::any_of(deferred.begin(), deferred.end(), [&](const deferred_job & d) {
+                    return !d.completed && (wait_layer == SSD_VRAM_COLLECT_ALL || d.key.layer == wait_layer);
+                });
+            };
+            if ((wait_layer >= 0 || wait_layer == SSD_VRAM_COLLECT_ALL) && copying()) {
+                ++deferred_layer_waits;
+                const auto wait_start = clock_type::now();
+                cv.wait(lock, [&] { return !copying(); });
+                deferred_wait_us += micros(wait_start);
+            }
+            if (!failure.empty()) { throw std::runtime_error(failure); }
+            for (auto it = deferred.begin(); it != deferred.end() && *count < capacity;) {
+                if (!it->completed) { ++it; continue; }
+                if (!it->aborted) {
+                    if (!table) { throw std::runtime_error("deferred Vulkan VRAM upload without a slot table"); }
+                    table->publish_upload(size_t(it->slot), it->key);
+                    ++deferred_published;
+                }
+                if (it->demote_token) { finished_demotes.emplace_back(it->demote_token, it->demote_ok); }
+                aborted[*count] = it->aborted ? 1 : 0;
+                out[(*count)++] = it->key;
+                it = deferred.erase(it);
+            }
+        }
+        rollback.armed = false;
+        if (!ram_demote_end) { return; }
+        for (const auto & d : finished_demotes) {
+            ram_demote_end(ram_demote_async_arg, d.first, d.second ? 1 : 0);
+            if (d.second) { ++demotions_saved; }
         }
     }
 
     void wait_deferred() {
         drain_deferred();
+        drain_seeds();
         std::lock_guard<std::mutex> lock(mutex);
         if (!failure.empty()) { throw std::runtime_error(failure); }
     }
@@ -4590,7 +5090,7 @@ struct vk_tier {
 int fail_tier(vk_tier * t, char * error, size_t size, const std::exception & e, bool cancel = false) {
     set_error(error, size, e.what());
     try {
-        if (cancel) { t->cancel(); } else { t->release(); }
+        if (cancel) { t->cancel(); } else { t->release(/*abort_seed_demotes=*/true); }
     } catch (const std::exception & drain_error) {
         GGML_LOG_ERROR("[ssd_vk_vram] cannot drain after %s: %s\n", e.what(), drain_error.what());
         std::abort();
@@ -4851,7 +5351,22 @@ void policy_set_ram_demote(void * p, ssd_vram_ram_demote_fn demote, void * arg) 
     t->ram_demote = demote;
     t->ram_demote_arg = arg;
 }
-void policy_set_ram_demote_async(void *, ssd_vram_ram_demote_begin_fn, ssd_vram_ram_demote_end_fn, void *) {}
+// Callers must only swap or unregister async callbacks when no async demote tokens are in flight.
+void policy_set_ram_demote_async(void * p, ssd_vram_ram_demote_begin_fn begin,
+                                 ssd_vram_ram_demote_end_fn end, void * arg) {
+    auto * t = static_cast<vk_tier *>(p);
+    if (!t) { return; }
+    t->ram_demote_begin = begin;
+    t->ram_demote_end = end;
+    t->ram_demote_async_arg = arg;
+    if (t->table) {
+        if (t->async_demote_enabled()) {
+            t->table->demote_cost = 0.0;
+        } else if (t->ram_demote && t->demote_us_per_expert > 0.0) {
+            t->table->demote_cost = t->demote_us_per_expert;
+        }
+    }
+}
 void policy_set_homed_layers(void * p, const int32_t * layers, int count) {
     auto * t = static_cast<vk_tier *>(p);
     if (!t) { return; }
@@ -4871,10 +5386,13 @@ int policy_release_storage(void * p) {
     auto * t = static_cast<vk_tier *>(p);
     if (!t) { return 0; }
     try {
-        std::lock_guard<std::mutex> lock(t->lifecycle_mutex);
-        if (!t->table && !t->has_storage()) { return 0; }
-        if (t->poisoned || !t->quiescent() || !t->deferred_empty()) { return 1; }
-        t->release_table_locked();
+        {
+            std::lock_guard<std::mutex> lock(t->lifecycle_mutex);
+            if (!t->table && !t->has_storage()) { return 0; }
+            if (t->poisoned || !t->quiescent() || !t->deferred_empty()) { return 1; }
+            t->release_table_locked();
+        }
+        t->flush_seed_demotes();
         return 0;
     } catch (const std::exception & x) {
         GGML_LOG_INFO("[ssd_vk_vram] event=release_storage status=fail error=%s\n", x.what());

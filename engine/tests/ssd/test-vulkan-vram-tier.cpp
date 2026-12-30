@@ -2361,6 +2361,769 @@ int main() {
         std::printf("  PASS multi_chunk_prefill_retains_buffers_with_empty_decode_blocks\n");
     }
 
+    // ---- Test 15: Async decode VRAM->RAM demotion, cancel rollback, release survival, fallbacks & ungated ----
+    {
+        const auto align4k = [](size_t b) { return (b + 4095u) & ~size_t(4095u); };
+        const size_t slot0_bytes = align4k(up0_bytes) + align4k(gate0_bytes) + align4k(down0_bytes);
+        const size_t u_slot0_bytes = align4k(up0_bytes) + align4k(down0_bytes);
+        const declared_layout single_layer_layout(latent, hidden, experts, {
+            { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+        });
+
+        ssd::gpu::testing::tier_options d_opts = opts;
+        d_opts.max_slots = 1;
+        d_opts.elastic = false;
+        d_opts.watermark = false;
+        d_opts.count_policy = false;
+        d_opts.half_life = 2.0;
+        d_opts.adaptive_admission = false;
+        d_opts.deferred_upload = true;
+        d_opts.async_upload = true;
+
+        struct decode_demote_state {
+            int sync_calls = 0;
+            int begin_calls = 0;
+            int end_calls = 0;
+            int end_ok = 0;
+            int begin_mode = 0; // 0: normal, 1: return 0, 2: return tok with null down dst
+            uint64_t next_tok = 0;
+            uint64_t last_end_tok = 0;
+            int last_end_ok = -1;
+            std::vector<uint8_t> async_buf[3];
+            std::vector<uint8_t> sync_buf[3];
+        } st;
+        st.async_buf[0].resize(up0_bytes, 0);
+        st.async_buf[1].resize(gate0_bytes, 0);
+        st.async_buf[2].resize(down0_bytes, 0);
+        st.sync_buf[0].resize(up0_bytes, 0);
+        st.sync_buf[1].resize(gate0_bytes, 0);
+        st.sync_buf[2].resize(down0_bytes, 0);
+
+        auto register_callbacks = [&](void * dtier, bool with_sync) {
+            if (with_sync) {
+                provider->policy->set_ram_demote(dtier,
+                    [](void * p, const ssd_vram_request *, const ssd_vram_request *,
+                       ssd_vram_copy_d2h_fn copy_d2h, void * copy_arg) -> int {
+                        auto * s = static_cast<decode_demote_state *>(p);
+                        ++s->sync_calls;
+                        std::fill(s->sync_buf[0].begin(), s->sync_buf[0].end(), uint8_t(0));
+                        std::fill(s->sync_buf[1].begin(), s->sync_buf[1].end(), uint8_t(0));
+                        std::fill(s->sync_buf[2].begin(), s->sync_buf[2].end(), uint8_t(0));
+                        return copy_d2h(copy_arg, s->sync_buf[0].data(), s->sync_buf[1].data(), s->sync_buf[2].data());
+                    }, &st);
+            }
+            provider->policy->set_ram_demote_async(dtier,
+                [](void * p, const ssd_vram_request *, void * dst_out[3]) -> uint64_t {
+                    auto * s = static_cast<decode_demote_state *>(p);
+                    ++s->begin_calls;
+                    if (s->begin_mode == 1) { return 0; }
+                    std::fill(s->async_buf[0].begin(), s->async_buf[0].end(), uint8_t(0));
+                    std::fill(s->async_buf[1].begin(), s->async_buf[1].end(), uint8_t(0));
+                    std::fill(s->async_buf[2].begin(), s->async_buf[2].end(), uint8_t(0));
+                    dst_out[0] = s->async_buf[0].data();
+                    dst_out[1] = s->async_buf[1].data();
+                    dst_out[2] = s->begin_mode == 2 ? nullptr : s->async_buf[2].data();
+                    return ++s->next_tok;
+                },
+                [](void * p, uint64_t tok, int ok) {
+                    auto * s = static_cast<decode_demote_state *>(p);
+                    ++s->end_calls;
+                    s->last_end_tok = tok;
+                    s->last_end_ok = ok;
+                    if (ok) { ++s->end_ok; }
+                }, &st);
+        };
+
+        auto check_rescued = [&](const std::vector<uint8_t> buf[3], int expert_id, const char * label) {
+            if (std::memcmp(buf[0].data(), role0(expert_id, 0), up0_bytes) != 0 ||
+                    std::memcmp(buf[1].data(), role0(expert_id, 1), gate0_bytes) != 0 ||
+                    std::memcmp(buf[2].data(), role0(expert_id, 2), down0_bytes) != 0) {
+                fail(label);
+            }
+        };
+
+        void * dtier = provider->testing->create(slot0_bytes, &d_opts, err, sizeof(err));
+        if (!dtier) { fail(err); }
+        if (provider->api->declare(dtier, &single_layer_layout.c, err, sizeof(err))) { fail(err); }
+        register_callbacks(dtier, true);
+
+        auto req_of = [&](int e) { return make_request(0, e, 0.75f, up0_bytes, gate0_bytes, down0_bytes); };
+        ssd_vram_request r0 = req_of(0), r1 = req_of(1), r2 = req_of(2), r3 = req_of(3), r4 = req_of(4);
+        int slot = -1, queued = 0, col = 0;
+        ssd_vram_request comp[2] = {};
+        int32_t ab[2] = {};
+        std::vector<float> dout(size_t(latent), 0.0f);
+        ssd_vram_activation act_s = {};
+        act_s.kind = SSD_VRAM_ACTIVATION_SWIGLU;
+
+        // 15a: Populate slot 0 with expert 0, then evict with expert 1 asynchronously.
+        if (provider->api->begin(dtier, 1, 1, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(dtier, &r0, 1, &slot, err, sizeof(err))) { fail(err); }
+        if (provider->deferred->admit(dtier, &r0, role0(0, 0), role0(0, 1), role0(0, 2), &queued, err, sizeof(err))) { fail(err); }
+        if (!queued) { fail("async decode demote setup did not queue"); }
+        if (provider->api->finish(dtier, dout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        if (provider->deferred->collect(dtier, SSD_VRAM_COLLECT_ALL, comp, ab, 2, &col, err, sizeof(err))) { fail(err); }
+        if (col != 1 || ab[0]) { fail("async decode demote setup did not collect"); }
+
+        if (provider->api->begin(dtier, 1, 2, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(dtier, &r1, 1, &slot, err, sizeof(err))) { fail(err); }
+        if (st.sync_calls != 0 || st.begin_calls != 0) { fail("prepare() ran sync or premature async demotion"); }
+        if (provider->deferred->admit(dtier, &r1, role0(1, 0), role0(1, 1), role0(1, 2), &queued, err, sizeof(err))) { fail(err); }
+        if (!queued || st.begin_calls != 1 || st.end_calls != 0) { fail("admit_deferred() did not begin async demotion"); }
+        if (provider->api->finish(dtier, dout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        if (provider->deferred->collect(dtier, SSD_VRAM_COLLECT_ALL, comp, ab, 2, &col, err, sizeof(err))) { fail(err); }
+        if (col != 1 || ab[0] || st.sync_calls != 0 || st.end_calls != 1 || st.end_ok != 1) {
+            fail("collect() did not finalize async decode demotion");
+        }
+        check_rescued(st.async_buf, 0, "async decode demotion corrupted victim 0 bytes");
+
+        // Verify expert 1 overwrote slot 0 cleanly after D2H by running a resident decode launch.
+        if (provider->api->begin(dtier, 1, 3, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(dtier, &r1, 1, &slot, err, sizeof(err))) { fail(err); }
+        if (slot < 0) { fail("promoted expert 1 not resident after async decode demotion"); }
+        if (provider->format->launch(dtier, x_input.data(), size_t(latent) * sizeof(float), &act_s, err, sizeof(err))) { fail(err); }
+        if (provider->api->finish(dtier, dout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        {
+            std::vector<float> ref1;
+            expert_ref(up0[1], gate0[1], down0[1], x_input.data(), SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, ref1);
+            for (auto & v : ref1) { v *= r1.weight; }
+            if (rel_l2(dout.data(), ref1.data(), size_t(latent)) > 5e-3) {
+                fail("promoted expert 1 compute output mismatch after async decode demotion");
+            }
+        }
+
+        // 15b: cancel() rolls back uncollected async demotion with ok=0; release() preserves it for collect().
+        if (provider->api->begin(dtier, 1, 4, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(dtier, &r2, 1, &slot, err, sizeof(err))) { fail(err); }
+        if (provider->deferred->admit(dtier, &r2, role0(2, 0), role0(2, 1), role0(2, 2), &queued, err, sizeof(err))) { fail(err); }
+        if (!queued || st.begin_calls != 2) { fail("cancel-rollback async demotion did not start"); }
+        if (provider->api->finish(dtier, dout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        if (provider->api->cancel(dtier, err, sizeof(err))) { fail(err); }
+        if (st.end_calls != 2 || st.end_ok != 1 || st.last_end_ok != 0) {
+            fail("cancel() did not roll back uncollected async decode demotion with ok=0");
+        }
+        if (provider->deferred->collect(dtier, SSD_VRAM_COLLECT_NONE, comp, ab, 2, &col, err, sizeof(err))) { fail(err); }
+        if (col != 0) { fail("collect() returned upload after cancel()"); }
+
+        // Epoch change triggers release(false): completed async demote survives as aborted for collect().
+        if (provider->api->begin(dtier, 2, 1, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(dtier, &r0, 1, &slot, err, sizeof(err))) { fail(err); }
+        if (provider->deferred->admit(dtier, &r0, role0(0, 0), role0(0, 1), role0(0, 2), &queued, err, sizeof(err))) { fail(err); }
+        if (provider->api->finish(dtier, dout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        if (provider->deferred->collect(dtier, SSD_VRAM_COLLECT_ALL, comp, ab, 2, &col, err, sizeof(err))) { fail(err); }
+        if (provider->api->begin(dtier, 2, 2, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(dtier, &r1, 1, &slot, err, sizeof(err))) { fail(err); }
+        if (provider->deferred->admit(dtier, &r1, role0(1, 0), role0(1, 1), role0(1, 2), &queued, err, sizeof(err))) { fail(err); }
+        if (provider->api->finish(dtier, dout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        if (provider->api->begin(dtier, 3, 1, 1, err, sizeof(err))) { fail(err); }
+        if (provider->deferred->collect(dtier, SSD_VRAM_COLLECT_NONE, comp, ab, 2, &col, err, sizeof(err))) { fail(err); }
+        if (col != 1 || !ab[0] || st.end_calls != 3 || st.end_ok != 2) {
+            fail("release() did not preserve completed async decode demotion for collect()");
+        }
+        check_rescued(st.async_buf, 0, "release-survived async decode demotion corrupted victim 0 bytes");
+
+        // 15c: Fallbacks: begin returning 0, invalid null active dst rollback, non-deferred admit, unadmitted finish.
+        if (provider->api->begin(dtier, 4, 1, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(dtier, &r0, 1, &slot, err, sizeof(err))) { fail(err); }
+        if (provider->deferred->admit(dtier, &r0, role0(0, 0), role0(0, 1), role0(0, 2), &queued, err, sizeof(err))) { fail(err); }
+        if (provider->api->finish(dtier, dout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        if (provider->deferred->collect(dtier, SSD_VRAM_COLLECT_ALL, comp, ab, 2, &col, err, sizeof(err))) { fail(err); }
+
+        st.begin_mode = 1; // return 0 -> sync fallback
+        if (provider->api->begin(dtier, 4, 2, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(dtier, &r1, 1, &slot, err, sizeof(err))) { fail(err); }
+        if (provider->deferred->admit(dtier, &r1, role0(1, 0), role0(1, 1), role0(1, 2), &queued, err, sizeof(err))) { fail(err); }
+        if (provider->api->finish(dtier, dout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        if (provider->deferred->collect(dtier, SSD_VRAM_COLLECT_ALL, comp, ab, 2, &col, err, sizeof(err))) { fail(err); }
+        if (st.sync_calls != 1) { fail("ram_demote_begin()==0 did not fall back to sync demote"); }
+        check_rescued(st.sync_buf, 0, "sync fallback on begin()==0 corrupted victim 0 bytes");
+
+        st.begin_mode = 2; // non-zero token with null down dst -> roll back token with ok=0 and sync fallback
+        const int ends_before_bad = st.end_calls;
+        const int ok_before_bad = st.end_ok;
+        if (provider->api->begin(dtier, 4, 3, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(dtier, &r2, 1, &slot, err, sizeof(err))) { fail(err); }
+        if (provider->deferred->admit(dtier, &r2, role0(2, 0), role0(2, 1), role0(2, 2), &queued, err, sizeof(err))) { fail(err); }
+        if (provider->api->finish(dtier, dout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        if (provider->deferred->collect(dtier, SSD_VRAM_COLLECT_ALL, comp, ab, 2, &col, err, sizeof(err))) { fail(err); }
+        if (st.end_calls != ends_before_bad + 1 || st.end_ok != ok_before_bad || st.last_end_ok != 0 || st.sync_calls != 2) {
+            fail("null active dst from ram_demote_begin did not roll back token and fall back to sync");
+        }
+        check_rescued(st.sync_buf, 1, "sync fallback on null dst corrupted victim 1 bytes");
+
+        st.begin_mode = 0;
+        // Non-deferred admit() fallback drains pending_demotes before overwriting slot.
+        if (provider->api->begin(dtier, 4, 4, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(dtier, &r3, 1, &slot, err, sizeof(err))) { fail(err); }
+        if (provider->api->admit(dtier, &r3, role0(3, 0), role0(3, 1), role0(3, 2), 0, err, sizeof(err))) { fail(err); }
+        if (provider->api->finish(dtier, dout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        if (st.sync_calls != 3) { fail("non-deferred admit() did not drain pending_demotes synchronously"); }
+        check_rescued(st.sync_buf, 2, "non-deferred admit() sync demote corrupted victim 2 bytes");
+
+        // Unadmitted finish() drains pending_demotes via sync fallback before table->finish().
+        if (provider->api->begin(dtier, 4, 5, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(dtier, &r4, 1, &slot, err, sizeof(err))) { fail(err); }
+        if (provider->api->finish(dtier, dout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        if (st.sync_calls != 4) { fail("unadmitted finish() did not drain pending_demotes synchronously"); }
+        check_rescued(st.sync_buf, 3, "unadmitted finish() sync demote corrupted victim 3 bytes");
+        provider->api->destroy(dtier);
+
+        // 15d: Async-only registration (no sync ram_demote) + ungated layout (gate=0, dst[1]==nullptr).
+        declared_layout ungated_d_layout(latent, hidden, 4, {
+            { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+        });
+        ungated_d_layout.formats[0].role[SSD_EXPERT_GATE] = {};
+        void * utier = provider->testing->create(u_slot0_bytes, &d_opts, err, sizeof(err));
+        if (!utier) { fail(err); }
+        if (provider->api->declare(utier, &ungated_d_layout.c, err, sizeof(err))) { fail(err); }
+        struct ungated_state {
+            int begin_calls = 0, end_calls = 0, end_ok = 0;
+            std::vector<uint8_t> up_dst, down_dst;
+        } ust;
+        ust.up_dst.resize(up0_bytes, 0);
+        ust.down_dst.resize(down0_bytes, 0);
+        provider->policy->set_ram_demote_async(utier,
+            [](void * p, const ssd_vram_request *, void * dst_out[3]) -> uint64_t {
+                auto * s = static_cast<ungated_state *>(p);
+                ++s->begin_calls;
+                dst_out[0] = s->up_dst.data();
+                dst_out[1] = nullptr;
+                dst_out[2] = s->down_dst.data();
+                return uint64_t(s->begin_calls);
+            },
+            [](void * p, uint64_t, int ok) {
+                auto * s = static_cast<ungated_state *>(p);
+                ++s->end_calls;
+                if (ok) { ++s->end_ok; }
+            }, &ust);
+        ssd_vram_request u0 = make_request(0, 0, 0.5f, up0_bytes, 0, down0_bytes);
+        ssd_vram_request u1 = make_request(0, 1, 0.5f, up0_bytes, 0, down0_bytes);
+        if (provider->api->begin(utier, 1, 1, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(utier, &u0, 1, &slot, err, sizeof(err))) { fail(err); }
+        if (provider->deferred->admit(utier, &u0, role0(0, 0), nullptr, role0(0, 2), &queued, err, sizeof(err))) { fail(err); }
+        if (provider->api->finish(utier, dout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        if (provider->deferred->collect(utier, SSD_VRAM_COLLECT_ALL, comp, ab, 2, &col, err, sizeof(err))) { fail(err); }
+        if (provider->api->begin(utier, 1, 2, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(utier, &u1, 1, &slot, err, sizeof(err))) { fail(err); }
+        if (provider->deferred->admit(utier, &u1, role0(1, 0), nullptr, role0(1, 2), &queued, err, sizeof(err))) { fail(err); }
+        if (provider->api->finish(utier, dout.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        if (provider->deferred->collect(utier, SSD_VRAM_COLLECT_ALL, comp, ab, 2, &col, err, sizeof(err))) { fail(err); }
+        if (ust.begin_calls != 1 || ust.end_calls != 1 || ust.end_ok != 1 ||
+                std::memcmp(ust.up_dst.data(), role0(0, 0), up0_bytes) != 0 ||
+                std::memcmp(ust.down_dst.data(), role0(0, 2), down0_bytes) != 0) {
+            fail("async-only ungated decode demotion failed or corrupted victim bytes");
+        }
+        provider->api->destroy(utier);
+        std::printf("  PASS async_decode_ram_demotion\n");
+    }
+
+    // ---- Test 16: Async batched prefill seed-swap demotion, constrained 64 KiB staging, cancel_prefill & cancel ----
+    {
+        const auto align4k = [](size_t b) { return (b + 4095u) & ~size_t(4095u); };
+        const size_t slot0_bytes = align4k(up0_bytes) + align4k(gate0_bytes) + align4k(down0_bytes);
+        ssd::gpu::testing::tier_options p_opts = opts;
+        p_opts.max_slots = 4;
+        p_opts.elastic = false;
+        p_opts.watermark = false;
+        p_opts.keep_across_requests = true;
+        p_opts.global = true;
+        p_opts.deferred_upload = true;
+        p_opts.async_upload = true;
+        p_opts.count_policy = true;
+        p_opts.min_count = 0.0;
+
+        const declared_layout single_layer_layout(latent, hidden, experts, {
+            { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+        });
+
+        auto init_and_preload = [&](void * ptier, int n_slots) {
+            // Allocate the fixed-budget table cleanly with all n_slots empty, then preload experts 0..n_slots-1.
+            ssd_vram_request probe = make_request(0, 0, 1.0f, up0_bytes, gate0_bytes, down0_bytes);
+            int probe_slot = -1;
+            std::vector<float> dummy_out(size_t(latent), 0.0f);
+            if (provider->api->begin(ptier, 1, 1, 1, err, sizeof(err))) { fail(err); }
+            if (provider->format->prepare(ptier, &probe, 1, &probe_slot, err, sizeof(err))) { fail(err); }
+            if (provider->api->finish(ptier, dummy_out.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+            if (provider->api->begin(ptier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+            int pre_slots = 0;
+            if (provider->elastic->preload_slots(ptier, &pre_slots, err, sizeof(err))) { fail(err); }
+            if (pre_slots != n_slots) {
+                std::fprintf(stderr, "preload_slots=%d want=%d\n", pre_slots, n_slots);
+                fail("unexpected preload_slots count for prefill seed demotion test");
+            }
+            for (int e = 0; e < n_slots; ++e) {
+                ssd_vram_request pr = make_request(0, e, 1.0f, up0_bytes, gate0_bytes, down0_bytes);
+                int copied = 0;
+                if (provider->elastic->preload(ptier, &pr, role0(e, 0), role0(e, 1), role0(e, 2), &copied, err, sizeof(err))) {
+                    fail(err);
+                }
+                if (!copied) { fail("preload did not fill slot for prefill seed demotion test"); }
+            }
+        };
+
+        struct seed_demote_state {
+            int sync_calls = 0;
+            int begin_calls = 0;
+            int end_calls = 0;
+            int end_ok = 0;
+            uint64_t next_tok = 0;
+            std::array<std::vector<uint8_t>, 4> up_buf, gate_buf, down_buf;
+            std::array<bool, 4> seen = {};
+        };
+
+        auto attach_seed_callbacks = [&](void * ptier, seed_demote_state & ss) {
+            for (int i = 0; i < 4; ++i) {
+                ss.up_buf[size_t(i)].assign(up0_bytes, 0);
+                ss.gate_buf[size_t(i)].assign(gate0_bytes, 0);
+                ss.down_buf[size_t(i)].assign(down0_bytes, 0);
+            }
+            provider->policy->set_ram_demote(ptier,
+                [](void * p, const ssd_vram_request *, const ssd_vram_request *,
+                   ssd_vram_copy_d2h_fn, void *) -> int {
+                    ++static_cast<seed_demote_state *>(p)->sync_calls;
+                    return 0;
+                }, &ss);
+            provider->policy->set_ram_demote_async(ptier,
+                [](void * p, const ssd_vram_request * victim, void * dst_out[3]) -> uint64_t {
+                    auto * s = static_cast<seed_demote_state *>(p);
+                    if (!victim || victim->expert < 0 || victim->expert >= 4) { return 0; }
+                    ++s->begin_calls;
+                    const size_t idx = size_t(victim->expert);
+                    s->seen[idx] = true;
+                    dst_out[0] = s->up_buf[idx].data();
+                    dst_out[1] = s->gate_buf[idx].data();
+                    dst_out[2] = s->down_buf[idx].data();
+                    return ++s->next_tok;
+                },
+                [](void * p, uint64_t, int ok) {
+                    auto * s = static_cast<seed_demote_state *>(p);
+                    ++s->end_calls;
+                    if (ok) { ++s->end_ok; }
+                }, &ss);
+        };
+
+        // 16a: 4 preloaded victims evicted in one batched prefill seed demotion under 64 KiB sync_staging cap,
+        //      with both GPU transients (4, 5) and CPU seed_host (6, 7) overwriting the evicted slots cleanly.
+        {
+            void * ptier = provider->testing->create(4 * slot0_bytes, &p_opts, err, sizeof(err));
+            if (!ptier) { fail(err); }
+            if (provider->api->declare(ptier, &single_layer_layout.c, err, sizeof(err))) { fail(err); }
+            init_and_preload(ptier, 4);
+
+            seed_demote_state ss;
+            attach_seed_callbacks(ptier, ss);
+
+            // Constrain device->sync_staging to 64 KiB (resetting first so capacity check allocates <= 64 KiB)
+            // so vk_buffer_read_batch() exercises multi-chunk splitting across roles and experts.
+            ggml_backend_reg_t vk_reg = ggml_backend_dev_backend_reg(device);
+            using set_limit_fn = void (*)(size_t);
+            using reset_fn     = void (*)(ggml_backend_t);
+            using stats_fn     = void (*)(ggml_backend_t, size_t *, size_t *, size_t *, size_t *, size_t *);
+            auto set_limit = reinterpret_cast<set_limit_fn>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_vk_test_set_sync_staging_limit"));
+            auto reset_stg = reinterpret_cast<reset_fn>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_vk_test_reset_sync_staging"));
+            auto get_stats = reinterpret_cast<stats_fn>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_vk_test_get_sync_staging_stats"));
+            ggml_backend_t tmp_vk = (set_limit && reset_stg && get_stats) ? ggml_backend_dev_init(device, nullptr) : nullptr;
+            struct staging_guard {
+                set_limit_fn fn;
+                ggml_backend_t be;
+                ~staging_guard() {
+                    if (fn) { fn(0); }
+                    if (be) { ggml_backend_free(be); }
+                }
+            } stg_guard{ set_limit, tmp_vk };
+            constexpr size_t small_cap = size_t(64) << 10;
+            if (tmp_vk) {
+                reset_stg(tmp_vk);
+                ggml_backend_synchronize(tmp_vk);
+                set_limit(small_cap);
+            }
+
+            if (provider->api->begin(ptier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+            if (provider->elastic->reserve_pass(ptier, 8, err, sizeof(err))) { fail(err); }
+            if (provider->elastic->reserve_accumulate(ptier, 8, err, sizeof(err))) { fail(err); }
+            if (provider->elastic->phase_complete(ptier, 0, err, sizeof(err))) { fail(err); }
+
+            ssd_vram_request preqs[4];
+            for (int i = 0; i < 4; ++i) {
+                preqs[i] = make_request(0, 4 + i, 1.0f, up0_bytes, gate0_bytes, down0_bytes);
+            }
+            const int32_t sroutes[4] = { 40, 35, 30, 25 };
+            int pslots[4] = { -1, -1, -1, -1 };
+            if (provider->prefill->seed_routes(ptier, sroutes, 4, err, sizeof(err))) { fail(err); }
+            if (provider->prefill->prepare(ptier, preqs, 4, pslots, err, sizeof(err))) { fail(err); }
+            if (ss.sync_calls != 0 || ss.begin_calls != 4) {
+                fail("prepare_prefill() did not reserve all 4 async seed demotions without sync calls");
+            }
+
+            // Launch GPU transients for requests 0 & 1 (experts 4 & 5); seed requests 2 & 3 (experts 6 & 7) via host.
+            ssd_vram_prefill_transient trans[2] = {};
+            for (int k = 0; k < 2; ++k) {
+                trans[k].request_index = k;
+                trans[k].source = SSD_VRAM_PREFILL_TRANSIENT_RAM;
+                trans[k].role[0] = role0(4 + k, 0);
+                trans[k].role[1] = role0(4 + k, 1);
+                trans[k].role[2] = role0(4 + k, 2);
+            }
+            std::vector<int32_t> proutes(8 * 2);
+            std::vector<float> pweights(8 * 2, 0.5f);
+            for (int t = 0; t < 8; ++t) {
+                proutes[size_t(t) * 2 + 0] = 0;
+                proutes[size_t(t) * 2 + 1] = 1;
+            }
+            ssd_vram_prefill_launch popts = {};
+            popts.activation.kind = SSD_VRAM_ACTIVATION_SWIGLU;
+            if (provider->prefill->launch(ptier, x_input.data(), size_t(latent) * sizeof(float),
+                    proutes.data(), pweights.data(), 2, 8, trans, 2, &popts, err, sizeof(err))) {
+                fail(err);
+            }
+            for (int k = 2; k < 4; ++k) {
+                if (provider->prefill->seed_host(ptier, k, role0(4 + k, 0), role0(4 + k, 1), role0(4 + k, 2), err, sizeof(err))) {
+                    fail(err);
+                }
+                if (provider->prefill->seed_wait(ptier, k, err, sizeof(err))) { fail(err); }
+            }
+            std::vector<float> pout(8 * size_t(latent), 0.0f);
+            if (provider->prefill->finish(ptier, pout.data(), size_t(latent), nullptr, err, sizeof(err))) { fail(err); }
+            std::vector<float> pref_f32(8 * size_t(latent), 0.0f);
+            std::vector<float> pref_q8(8 * size_t(latent), 0.0f);
+            for (int t = 0; t < 8; ++t) {
+                for (int e : { 4, 5 }) {
+                    std::vector<float> df, dq;
+                    expert_ref(up0[size_t(e)], gate0[size_t(e)], down0[size_t(e)],
+                        x_input.data() + size_t(t) * latent,
+                        SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, df, false);
+                    expert_ref(up0[size_t(e)], gate0[size_t(e)], down0[size_t(e)],
+                        x_input.data() + size_t(t) * latent,
+                        SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, dq, true);
+                    for (int c = 0; c < latent; ++c) {
+                        pref_f32[size_t(t) * latent + size_t(c)] += 0.5f * df[size_t(c)];
+                        pref_q8[size_t(t) * latent + size_t(c)]  += 0.5f * dq[size_t(c)];
+                    }
+                }
+            }
+            if (std::min(rel_l2(pout.data(), pref_f32.data(), pout.size()),
+                         rel_l2(pout.data(), pref_q8.data(), pout.size())) > 5e-3) {
+                fail("prefill GPU transient output mismatch after async seed demotion");
+            }
+            if (ss.sync_calls != 0 || ss.end_calls != 4 || ss.end_ok != 4) {
+                fail("finish_prefill() did not flush all 4 async seed demotions with ok=1");
+            }
+            if (tmp_vk) {
+                size_t ctx_stg = 0, dev_stg = 0, gc = 0, comp = 0, xfer = 0;
+                get_stats(tmp_vk, &ctx_stg, &dev_stg, &gc, &comp, &xfer);
+                if (dev_stg == 0 || dev_stg > small_cap) {
+                    fail("constrained 64 KiB sync_staging cap was not exercised by vk_buffer_read_batch");
+                }
+            }
+            for (int v = 0; v < 4; ++v) {
+                if (!ss.seen[size_t(v)] ||
+                        std::memcmp(ss.up_buf[size_t(v)].data(), role0(v, 0), up0_bytes) != 0 ||
+                        std::memcmp(ss.gate_buf[size_t(v)].data(), role0(v, 1), gate0_bytes) != 0 ||
+                        std::memcmp(ss.down_buf[size_t(v)].data(), role0(v, 2), down0_bytes) != 0) {
+                    fail("async batched prefill seed demotion corrupted rescued victim bytes");
+                }
+            }
+            // Transition to decode: all 4 seeded experts (4..7) must be resident and compute accurately.
+            if (provider->elastic->phase_complete(ptier, 1, err, sizeof(err))) { fail(err); }
+            const int32_t check8[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+            uint8_t held8[8] = {};
+            provider->residency->held(ptier, 0, check8, 8, held8);
+            for (int e = 0; e < 4; ++e) {
+                if (held8[e] || !held8[4 + e]) { fail("unexpected residency after async prefill seed swap"); }
+            }
+            if (provider->api->begin(ptier, 1, 1, 1, err, sizeof(err))) { fail(err); }
+            if (provider->format->prepare(ptier, preqs, 4, pslots, err, sizeof(err))) { fail(err); }
+            for (int i = 0; i < 4; ++i) {
+                if (pslots[i] < 0) { fail("seeded expert missed in decode after async seed demotion"); }
+            }
+            ssd_vram_activation act_sw = {};
+            act_sw.kind = SSD_VRAM_ACTIVATION_SWIGLU;
+            if (provider->format->launch(ptier, x_input.data(), size_t(latent) * sizeof(float), &act_sw, err, sizeof(err))) {
+                fail(err);
+            }
+            std::vector<float> dec4_out(4 * size_t(latent), 0.0f);
+            if (provider->api->finish(ptier, dec4_out.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+            for (int i = 0; i < 4; ++i) {
+                std::vector<float> ref_i;
+                expert_ref(up0[4 + i], gate0[4 + i], down0[4 + i], x_input.data(),
+                    SSD_VRAM_ACTIVATION_SWIGLU, 0, 0, 0, nullptr, 0, ref_i);
+                if (rel_l2(dec4_out.data() + size_t(i) * latent, ref_i.data(), size_t(latent)) > 5e-3) {
+                    fail("seeded expert decode output mismatch after async seed demotion");
+                }
+            }
+            provider->api->destroy(ptier);
+        }
+
+        // 16b: cancel_prefill() with hits==0 (prefill_live==false) drains & flushes seed demotions (live);
+        //      api->cancel() rolls back both settled and live in-flight seed demotions with ok=0.
+        for (const int mode : { 0, 1, 2 }) {
+            // mode 0: live cancel_prefill() (no prior deferred->wait)
+            // mode 1: deferred->wait() then api->cancel()
+            // mode 2: live api->cancel() (no prior deferred->wait)
+            ssd::gpu::testing::tier_options c_opts = p_opts;
+            c_opts.max_slots = 2;
+            void * ctier = provider->testing->create(2 * slot0_bytes, &c_opts, err, sizeof(err));
+            if (!ctier) { fail(err); }
+            if (provider->api->declare(ctier, &single_layer_layout.c, err, sizeof(err))) { fail(err); }
+            init_and_preload(ctier, 2);
+            seed_demote_state cs;
+            attach_seed_callbacks(ctier, cs);
+
+            if (provider->api->begin(ctier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+            if (provider->elastic->reserve_pass(ctier, 8, err, sizeof(err))) { fail(err); }
+            if (provider->elastic->phase_complete(ctier, 0, err, sizeof(err))) { fail(err); }
+            ssd_vram_request creqs[2] = {
+                make_request(0, 2, 1.0f, up0_bytes, gate0_bytes, down0_bytes),
+                make_request(0, 3, 1.0f, up0_bytes, gate0_bytes, down0_bytes),
+            };
+            const int32_t croutes[2] = { 40, 35 };
+            int cslots[2] = { -1, -1 };
+            if (provider->prefill->seed_routes(ctier, croutes, 2, err, sizeof(err))) { fail(err); }
+            if (provider->prefill->prepare(ctier, creqs, 2, cslots, err, sizeof(err))) { fail(err); }
+            if (cslots[0] >= 0 || cslots[1] >= 0 || cs.begin_calls != 2 || cs.sync_calls != 0) {
+                fail("expected hits==0 with 2 async seed demotions queued");
+            }
+            if (mode == 1) {
+                if (provider->deferred->wait(ctier, err, sizeof(err))) { fail(err); }
+            }
+            if (mode == 1 || mode == 2) {
+                if (provider->api->cancel(ctier, err, sizeof(err))) { fail(err); }
+                if (cs.end_calls != 2 || cs.end_ok != 0) {
+                    fail("api->cancel() did not abort prefill seed demotions with ok=0");
+                }
+            } else {
+                if (provider->prefill->cancel(ctier, err, sizeof(err))) { fail(err); }
+                if (cs.end_calls != 2 || cs.end_ok != 2) {
+                    fail("cancel_prefill() with hits==0 did not flush completed prefill seed demotions");
+                }
+                for (int v = 0; v < 2; ++v) {
+                    if (std::memcmp(cs.up_buf[size_t(v)].data(), role0(v, 0), up0_bytes) != 0 ||
+                            std::memcmp(cs.gate_buf[size_t(v)].data(), role0(v, 1), gate0_bytes) != 0 ||
+                            std::memcmp(cs.down_buf[size_t(v)].data(), role0(v, 2), down0_bytes) != 0) {
+                        fail("cancel_prefill() rescued bytes mismatch");
+                    }
+                }
+            }
+            provider->api->destroy(ctier);
+        }
+
+        // 16c: plan_sink_seeds() edge paths: ram_holds() skip (victim 0), begin()==0 sync fallback (victim 1),
+        //      null active dst rollback + sync fallback (victim 2), normal async rescue (victim 3).
+        {
+            void * ftier = provider->testing->create(4 * slot0_bytes, &p_opts, err, sizeof(err));
+            if (!ftier) { fail(err); }
+            if (provider->api->declare(ftier, &single_layer_layout.c, err, sizeof(err))) { fail(err); }
+            init_and_preload(ftier, 4);
+
+            struct fallback_seed_state {
+                int holds_skipped = 0;
+                int begin_zero = 0;
+                int begin_bad_dst = 0;
+                int begin_ok = 0;
+                int end_abort = 0;
+                int end_ok = 0;
+                int sync_rescued = 0;
+                uint64_t next_tok = 0;
+                std::array<std::vector<uint8_t>, 4> up_buf, gate_buf, down_buf;
+                std::array<bool, 4> rescued = {};
+            } fs;
+            for (int i = 0; i < 4; ++i) {
+                fs.up_buf[size_t(i)].assign(up0_bytes, 0);
+                fs.gate_buf[size_t(i)].assign(gate0_bytes, 0);
+                fs.down_buf[size_t(i)].assign(down0_bytes, 0);
+            }
+            provider->policy->set_ram_holds(ftier,
+                [](void * p, int32_t layer, int32_t expert) -> int {
+                    auto * s = static_cast<fallback_seed_state *>(p);
+                    if (layer == 0 && expert == 0) { ++s->holds_skipped; return 1; }
+                    return 0;
+                }, &fs);
+            provider->policy->set_ram_demote(ftier,
+                [](void * p, const ssd_vram_request * victim, const ssd_vram_request *,
+                   ssd_vram_copy_d2h_fn copy_d2h, void * copy_arg) -> int {
+                    auto * s = static_cast<fallback_seed_state *>(p);
+                    if (!victim || victim->expert < 0 || victim->expert >= 4) { return 0; }
+                    const size_t idx = size_t(victim->expert);
+                    if (!copy_d2h(copy_arg, s->up_buf[idx].data(), s->gate_buf[idx].data(), s->down_buf[idx].data())) {
+                        return 0;
+                    }
+                    s->rescued[idx] = true;
+                    ++s->sync_rescued;
+                    return 1;
+                }, &fs);
+            provider->policy->set_ram_demote_async(ftier,
+                [](void * p, const ssd_vram_request * victim, void * dst_out[3]) -> uint64_t {
+                    auto * s = static_cast<fallback_seed_state *>(p);
+                    if (!victim || victim->expert < 0 || victim->expert >= 4) { return 0; }
+                    if (victim->expert == 1) { ++s->begin_zero; return 0; }
+                    if (victim->expert == 2) {
+                        ++s->begin_bad_dst;
+                        dst_out[0] = s->up_buf[2].data();
+                        dst_out[1] = nullptr; // invalid null active role -> must rollback + sync fallback
+                        dst_out[2] = s->down_buf[2].data();
+                        return ++s->next_tok;
+                    }
+                    ++s->begin_ok;
+                    const size_t idx = size_t(victim->expert);
+                    dst_out[0] = s->up_buf[idx].data();
+                    dst_out[1] = s->gate_buf[idx].data();
+                    dst_out[2] = s->down_buf[idx].data();
+                    return ++s->next_tok;
+                },
+                [](void * p, uint64_t, int ok) {
+                    auto * s = static_cast<fallback_seed_state *>(p);
+                    if (ok) { ++s->end_ok; s->rescued[3] = true; }
+                    else { ++s->end_abort; }
+                }, &fs);
+
+            if (provider->api->begin(ftier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+            if (provider->elastic->reserve_pass(ftier, 8, err, sizeof(err))) { fail(err); }
+            if (provider->elastic->phase_complete(ftier, 0, err, sizeof(err))) { fail(err); }
+            ssd_vram_request freq[4];
+            for (int i = 0; i < 4; ++i) {
+                freq[i] = make_request(0, 4 + i, 1.0f, up0_bytes, gate0_bytes, down0_bytes);
+            }
+            const int32_t froutes[4] = { 40, 35, 30, 25 };
+            int fslots[4] = { -1, -1, -1, -1 };
+            if (provider->prefill->seed_routes(ftier, froutes, 4, err, sizeof(err))) { fail(err); }
+            if (provider->prefill->prepare(ftier, freq, 4, fslots, err, sizeof(err))) { fail(err); }
+            if (provider->prefill->cancel(ftier, err, sizeof(err))) { fail(err); }
+            if (fs.holds_skipped < 1 || fs.begin_zero != 1 || fs.begin_bad_dst != 1 ||
+                    fs.begin_ok != 1 || fs.end_abort != 1 || fs.end_ok != 1 || fs.sync_rescued != 2) {
+                std::fprintf(stderr, "16c counts: holds=%d zero=%d bad=%d ok=%d abort=%d end_ok=%d sync=%d\n",
+                    fs.holds_skipped, fs.begin_zero, fs.begin_bad_dst, fs.begin_ok,
+                    fs.end_abort, fs.end_ok, fs.sync_rescued);
+                fail("plan_sink_seeds() fallback/skip counts mismatch");
+            }
+            for (int v = 1; v < 4; ++v) {
+                if (!fs.rescued[size_t(v)] ||
+                        std::memcmp(fs.up_buf[size_t(v)].data(), role0(v, 0), up0_bytes) != 0 ||
+                        std::memcmp(fs.gate_buf[size_t(v)].data(), role0(v, 1), gate0_bytes) != 0 ||
+                        std::memcmp(fs.down_buf[size_t(v)].data(), role0(v, 2), down0_bytes) != 0) {
+                    fail("plan_sink_seeds() fallback rescued bytes mismatch");
+                }
+            }
+            provider->api->destroy(ftier);
+        }
+
+        // 16d: Multi-VkBuffer batching in vk_buffer_read_batch(): 18 slots span 2 blocks
+        //      (blocks[0] slots 0..15, blocks[1] slots 16..17); evicting slots 14..17 exercises
+        //      the multi-buffer src_buf split loop inside one batched transfer submission.
+        {
+            const declared_layout two_layer_q8(latent, hidden, experts, {
+                { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+                { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+            });
+            ssd::gpu::testing::tier_options m_opts = p_opts;
+            m_opts.max_slots = 18;
+            void * mtier = provider->testing->create(18 * slot0_bytes, &m_opts, err, sizeof(err));
+            if (!mtier) { fail(err); }
+            if (provider->api->declare(mtier, &two_layer_q8.c, err, sizeof(err))) { fail(err); }
+
+            // Allocate 2 blocks (16 + 2 = 18 slots) and preload layer 0 experts 0..15 + layer 1 experts 0..1.
+            ssd_vram_request probe = make_request(0, 0, 1.0f, up0_bytes, gate0_bytes, down0_bytes);
+            int probe_slot = -1;
+            std::vector<float> dummy_out(size_t(latent), 0.0f);
+            if (provider->api->begin(mtier, 1, 1, 1, err, sizeof(err))) { fail(err); }
+            if (provider->format->prepare(mtier, &probe, 1, &probe_slot, err, sizeof(err))) { fail(err); }
+            if (provider->api->finish(mtier, dummy_out.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+            if (provider->api->begin(mtier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+            int pre_slots = 0;
+            if (provider->elastic->preload_slots(mtier, &pre_slots, err, sizeof(err))) { fail(err); }
+            if (pre_slots != 18) { fail("expected 18 preload slots across 2 Vulkan blocks"); }
+            for (int e = 0; e < 16; ++e) {
+                ssd_vram_request pr = make_request(0, e, 1.0f, up0_bytes, gate0_bytes, down0_bytes);
+                int copied = 0;
+                if (provider->elastic->preload(mtier, &pr, role0(e, 0), role0(e, 1), role0(e, 2), &copied, err, sizeof(err)) || !copied) {
+                    fail("preload layer 0 failed for multi-VkBuffer test");
+                }
+            }
+            for (int e = 0; e < 2; ++e) {
+                ssd_vram_request pr = make_request(1, e, 1.0f, up0_bytes, gate0_bytes, down0_bytes);
+                int copied = 0;
+                if (provider->elastic->preload(mtier, &pr, role0(e, 0), role0(e, 1), role0(e, 2), &copied, err, sizeof(err)) || !copied) {
+                    fail("preload layer 1 failed for multi-VkBuffer test");
+                }
+            }
+            // Touch layer 0 experts 0..13 in decode so only 2 cold slots remain in block 0
+            // (layer 0 experts 14..15) and 2 in block 1 (layer 1 experts 0..1); evicting >= 3
+            // victims in one prefill batch guarantees spanning both VkBuffers.
+            std::vector<ssd_vram_request> hot0_reqs;
+            hot0_reqs.reserve(14);
+            for (int e = 0; e < 14; ++e) {
+                hot0_reqs.push_back(make_request(0, e, 1.0f, up0_bytes, gate0_bytes, down0_bytes));
+            }
+            std::vector<int> hot0_slots(14, -1);
+            if (provider->api->begin(mtier, 1, 1, 1, err, sizeof(err))) { fail(err); }
+            if (provider->format->prepare(mtier, hot0_reqs.data(), 14, hot0_slots.data(), err, sizeof(err))) { fail(err); }
+            if (provider->api->finish(mtier, dummy_out.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+
+            struct multi_buf_state {
+                int begin_calls = 0;
+                int end_ok = 0;
+                uint64_t next_tok = 0;
+                std::vector<std::pair<int32_t, int32_t>> victims;
+                std::vector<std::vector<uint8_t>> up_b, gate_b, down_b;
+            } ms;
+            ms.victims.reserve(8);
+            ms.up_b.reserve(8);
+            ms.gate_b.reserve(8);
+            ms.down_b.reserve(8);
+            provider->policy->set_ram_demote_async(mtier,
+                [](void * p, const ssd_vram_request * victim, void * dst_out[3]) -> uint64_t {
+                    auto * s = static_cast<multi_buf_state *>(p);
+                    if (!victim) { return 0; }
+                    const size_t idx = s->victims.size();
+                    s->victims.emplace_back(victim->layer, victim->expert);
+                    s->up_b.emplace_back(victim->role[0].bytes, 0);
+                    s->gate_b.emplace_back(victim->role[1].bytes, 0);
+                    s->down_b.emplace_back(victim->role[2].bytes, 0);
+                    dst_out[0] = s->up_b[idx].data();
+                    dst_out[1] = s->gate_b[idx].data();
+                    dst_out[2] = s->down_b[idx].data();
+                    ++s->begin_calls;
+                    return ++s->next_tok;
+                },
+                [](void * p, uint64_t, int ok) {
+                    if (ok) { ++static_cast<multi_buf_state *>(p)->end_ok; }
+                }, &ms);
+
+            if (provider->api->begin(mtier, 2, 0, 0, err, sizeof(err))) { fail(err); }
+            if (provider->elastic->reserve_pass(mtier, 8, err, sizeof(err))) { fail(err); }
+            if (provider->elastic->phase_complete(mtier, 0, err, sizeof(err))) { fail(err); }
+            ssd_vram_request mreqs[4];
+            for (int i = 0; i < 4; ++i) {
+                mreqs[i] = make_request(1, 2 + i, 1.0f, up0_bytes, gate0_bytes, down0_bytes);
+            }
+            const int32_t mroutes[4] = { 40, 35, 30, 25 };
+            int mslots[4] = { -1, -1, -1, -1 };
+            if (provider->prefill->seed_routes(mtier, mroutes, 4, err, sizeof(err))) { fail(err); }
+            if (provider->prefill->prepare(mtier, mreqs, 4, mslots, err, sizeof(err))) { fail(err); }
+            if (provider->prefill->cancel(mtier, err, sizeof(err))) { fail(err); }
+            if (ms.begin_calls < 3 || ms.end_ok != ms.begin_calls) {
+                std::fprintf(stderr, "16d multi-VkBuffer: begin=%d end_ok=%d\n", ms.begin_calls, ms.end_ok);
+                fail("multi-VkBuffer batched seed demotion did not rescue >= 3 victims");
+            }
+            bool saw_block0 = false, saw_block1 = false;
+            for (size_t i = 0; i < ms.victims.size(); ++i) {
+                const int32_t l = ms.victims[i].first;
+                const int32_t e = ms.victims[i].second;
+                if (l == 0 && (e == 14 || e == 15)) { saw_block0 = true; }
+                if (l == 1 && (e == 0 || e == 1))   { saw_block1 = true; }
+                if (std::memcmp(ms.up_b[i].data(), role0(e, 0), up0_bytes) != 0 ||
+                        std::memcmp(ms.gate_b[i].data(), role0(e, 1), gate0_bytes) != 0 ||
+                        std::memcmp(ms.down_b[i].data(), role0(e, 2), down0_bytes) != 0) {
+                    fail("multi-VkBuffer batched seed demotion corrupted rescued victim bytes");
+                }
+            }
+            if (!saw_block0 || !saw_block1) {
+                fail("multi-VkBuffer test did not evict victims from both Vulkan blocks");
+            }
+            provider->api->destroy(mtier);
+        }
+        std::printf("  PASS async_prefill_seed_demotion_and_staging_chunks\n");
+    }
+
     std::printf("VULKAN_VRAM_TIER_PASS prefill_rel_l2=%.6f edge_rel_l2=%.6f copy_gbps=%.2f const8_call_us=%.1f const8_expert_us=%.1f\n",
         pre_err, pre_edge_err, costs.pageable_us_per_mb > 0.0 ? 1e3 / costs.pageable_us_per_mb : 0.0,
         const8_costs.resident_call_us, const8_costs.resident_expert_us);
