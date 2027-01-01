@@ -76,6 +76,26 @@ bool vk_prefill_scatter_add_async(ggml_backend_t backend,
                                   const vk_prefill_scatter_item * items,
                                   size_t count);
 
+static constexpr uint32_t kVkBatchTimerSlots = 2;
+
+// Returns true when backend supports deferred single-submit graph recording and
+// timeline-semaphore event pipelining (false on !support_async, perf logger, or check-results builds).
+bool vk_backend_supports_async(ggml_backend_t backend);
+
+// Records cgraph into backend's open compute command buffer without closing/submitting on
+// last_node, suppressing node/byte/flops_submit/almost_ready splits while keeping pre_flush
+// pacing on max_flops_per_submit overflow.
+// Emits a barrier and clears dangling unsynced node pointers before returning so trailing
+// transfers, scatter-add, timestamps, and event_record coalesce into one vkQueueSubmit.
+// Requires no abort_callback on the private tier backend (an abort triggers full sync+cleanup).
+ggml_status vk_graph_record_async(ggml_backend_t backend, ggml_cgraph * cgraph);
+
+// Records a GPU timestamp begin/end pair (Vulkan 1.0 command-buffer query reset + eAllCommands)
+// into the backend's open compute command buffer. Read back after event_synchronize without eWait.
+bool vk_batch_timer_begin(ggml_backend_t backend, uint32_t slot);
+bool vk_batch_timer_end(ggml_backend_t backend, uint32_t slot);
+bool vk_batch_timer_read_us(ggml_backend_t backend, uint32_t slot, double * out_us);
+
 // Resident VRAM tier provider for discrete Vulkan GPUs. Pass with_dense_transport=false for
 // devices lacking timeline-semaphore async support or CPU/software Vulkan devices.
 const provider_v1 * vulkan_vram_tier_provider(bool with_dense_transport = true);

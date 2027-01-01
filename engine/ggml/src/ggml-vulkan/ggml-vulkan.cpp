@@ -891,6 +891,7 @@ struct vk_device_struct {
     bool single_queue;
     bool support_async;
     bool async_use_transfer_queue;
+    uint32_t compute_timestamp_valid_bits {};
     uint32_t subgroup_size;
     uint32_t subgroup_size_log2;
     uint32_t shader_core_count;
@@ -2470,6 +2471,11 @@ struct ggml_backend_vk_context {
     std::unique_ptr<vk_perf_logger> perf_logger;
     vk::QueryPool query_pool;
     std::vector<const char *> query_fusion_names;
+
+    // per-bank GPU timestamp queries for pipelined Vulkan VRAM tier prefill batches
+    enum class batch_timer_state : uint8_t { idle = 0, begun, ended };
+    vk::QueryPool batch_timer_pool;
+    batch_timer_state batch_timer_states[ssd::gpu::kVkBatchTimerSlots] {};
 
     ggml_abort_callback abort_callback {};
     void * abort_callback_data {};
@@ -6988,6 +6994,9 @@ static vk_device ggml_vk_get_device(size_t idx) {
 
         // Queues
         ggml_vk_create_queue(device, device->compute_queue, compute_queue_family_index, 0, { vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer }, false);
+        device->compute_timestamp_valid_bits = compute_queue_family_index < queue_family_props.size()
+            ? queue_family_props[compute_queue_family_index].timestampValidBits
+            : 0;
 
         // Shaders
         // Disable matmul tile sizes early if performance low or not supported
@@ -16790,6 +16799,11 @@ static void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
 
     ggml_vk_graph_cleanup(ctx);
 
+    if (ctx->batch_timer_pool) {
+        ctx->device->device.destroyQueryPool(ctx->batch_timer_pool);
+        ctx->batch_timer_pool = vk::QueryPool{};
+    }
+
     ggml_vk_destroy_buffer(ctx->prealloc_x);
     ggml_vk_destroy_buffer(ctx->prealloc_y);
     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
@@ -17458,10 +17472,18 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
 
     vk_context compute_ctx;
     vk_command_buffer* cmd_buf = nullptr;
+    bool fence_submitted = false;
     if (do_transfer) {
         compute_ctx = ctx->compute_ctx.lock();
         if (compute_ctx->s) {
             cmd_buf = compute_ctx->s->buffer;
+        }
+
+        const bool pending_tl = ctx->device->async_use_transfer_queue &&
+                                ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value;
+        if (pending_tl && compute_ctx->s != nullptr && !compute_ctx->seqs.empty()) {
+            compute_ctx->s->wait_semaphores.push_back(ctx->transfer_semaphore);
+            ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
         }
 
         ggml_vk_sync_host(compute_ctx);
@@ -17470,30 +17492,44 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         for (auto& cpy : compute_ctx->in_memcpys) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
+        compute_ctx->in_memcpys.clear();
+        for (auto& mset : compute_ctx->memsets) {
+            memset(mset.dst, mset.val, mset.n);
+        }
+        compute_ctx->memsets.clear();
 
-        ggml_vk_submit(compute_ctx, {});
+        const bool still_pending_tl = ctx->device->async_use_transfer_queue &&
+                                      ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value;
+        if (!still_pending_tl) {
+            ggml_vk_submit(compute_ctx, ctx->fence);
+            fence_submitted = true;
+        } else {
+            ggml_vk_submit(compute_ctx, {});
+        }
         ctx->submit_pending = true;
     }
 
     if (ctx->submit_pending) {
-        if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
-            vk::TimelineSemaphoreSubmitInfo tl_info{
-                1, &ctx->transfer_semaphore.value,
-                0, nullptr,
-            };
-            vk::PipelineStageFlags stage = ctx->device->transfer_queue.stage_flags;
-            vk::SubmitInfo si{
-                1, &ctx->transfer_semaphore.s, &stage,
-                0, nullptr,
-                0, nullptr,
-            };
-            si.setPNext(&tl_info);
-            std::lock_guard<std::mutex> guard(queue_mutex);
-            ctx->device->compute_queue.queue.submit({ si }, ctx->fence);
-            ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
-        } else {
-            std::lock_guard<std::mutex> guard(queue_mutex);
-            ctx->device->compute_queue.queue.submit({}, ctx->fence);
+        if (!fence_submitted) {
+            if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
+                vk::TimelineSemaphoreSubmitInfo tl_info{
+                    1, &ctx->transfer_semaphore.value,
+                    0, nullptr,
+                };
+                vk::PipelineStageFlags stage = ctx->device->transfer_queue.stage_flags;
+                vk::SubmitInfo si{
+                    1, &ctx->transfer_semaphore.s, &stage,
+                    0, nullptr,
+                    0, nullptr,
+                };
+                si.setPNext(&tl_info);
+                std::lock_guard<std::mutex> guard(queue_mutex);
+                ctx->device->compute_queue.queue.submit({ si }, ctx->fence);
+                ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
+            } else {
+                std::lock_guard<std::mutex> guard(queue_mutex);
+                ctx->device->compute_queue.queue.submit({}, ctx->fence);
+            }
         }
         ggml_vk_wait_for_fence(ctx);
         ctx->submit_pending = false;
@@ -17511,6 +17547,7 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         for (auto& cpy : compute_ctx->out_memcpys) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
+        compute_ctx->out_memcpys.clear();
         ctx->compute_ctx.reset();
     }
 }
@@ -17971,9 +18008,16 @@ static int32_t find_first_set(uint32_t x) {
     return ret;
 }
 
-static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+static ggml_status ggml_vk_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph, bool defer_final_submit) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+
+    if (vk_perf_logger_enabled || !ctx->device->support_async) {
+        defer_final_submit = false;
+    }
+#if defined(GGML_VULKAN_CHECK_RESULTS)
+    defer_final_submit = false;
+#endif
 
     if (ctx->abort_callback && ctx->abort_callback(ctx->abort_callback_data)) {
         return GGML_STATUS_ABORTED;
@@ -18319,15 +18363,17 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
 
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
-        bool almost_ready = !small_graph && (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
-        bool flops_submit = !vk_perf_logger_enabled && submit_flops >= max_flops_per_submit;
-        bool submit = (submitted_nodes >= nodes_per_submit) ||
+        bool almost_ready = !defer_final_submit && !small_graph && (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
+        bool flops_submit = !defer_final_submit && !vk_perf_logger_enabled && submit_flops >= max_flops_per_submit;
+        bool is_last_node = i + ctx->num_additional_fused_ops >= last_node;
+        bool submit = !defer_final_submit && (
+                      (submitted_nodes >= nodes_per_submit) ||
                       (mul_mat_bytes_per_submit != 0 && mul_mat_bytes >= mul_mat_bytes_per_submit) ||
                       flops_submit ||
-                      (i + ctx->num_additional_fused_ops >= last_node) ||
-                      (almost_ready && !ctx->almost_ready_fence_pending);
+                      is_last_node ||
+                      (almost_ready && !ctx->almost_ready_fence_pending));
 
-        bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit, pre_flush, flops_submit);
+        bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, !defer_final_submit && is_last_node, almost_ready, submit, pre_flush, flops_submit);
 
         if (vk_perf_logger_enabled && enqueued) {
             compute_ctx = ggml_vk_get_compute_ctx(ctx);
@@ -18417,6 +18463,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->perf_logger->print_timings();
     }
 
+    if (defer_final_submit) {
+        if (!ctx->compute_ctx.expired() &&
+            (!ctx->unsynced_nodes_written.empty() || !ctx->unsynced_nodes_read.empty())) {
+            compute_ctx = ctx->compute_ctx.lock();
+            ggml_vk_sync_buffers(ctx, compute_ctx);
+        }
+        ctx->unsynced_nodes_written.clear();
+        ctx->unsynced_nodes_read.clear();
+        ctx->prealloc_y_last_tensor_used = nullptr;
+        ctx->prealloc_y_last_pipeline_used = nullptr;
+    }
+
     if (!ctx->device->support_async) {
         ggml_vk_synchronize(ctx);
     }
@@ -18424,6 +18482,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     return GGML_STATUS_SUCCESS;
 
     UNUSED(backend);
+}
+
+static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    return ggml_vk_graph_compute_impl(backend, cgraph, /*defer_final_submit=*/false);
 }
 
 // Sort the graph for improved parallelism.
@@ -18708,6 +18770,13 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
 
     ggml_vk_submit_transfer_ctx(ctx);
 
+    if (!ctx->compute_ctx.expired()) {
+        vk_context pending_ctx = ctx->compute_ctx.lock();
+        if (pending_ctx && !pending_ctx->out_memcpys.empty()) {
+            ggml_vk_synchronize(ctx);
+        }
+    }
+
     vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
     auto* cmd_buf = compute_ctx->s->buffer; // retrieve pointer before it gets reset
 
@@ -18731,6 +18800,15 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
     vkev->tl_semaphore.value++;
     compute_ctx->s->signal_semaphores.push_back(vkev->tl_semaphore);
     ggml_vk_ctx_end(compute_ctx);
+
+    for (auto & cpy : compute_ctx->in_memcpys) {
+        memcpy(cpy.dst, cpy.src, cpy.n);
+    }
+    compute_ctx->in_memcpys.clear();
+    for (auto & mset : compute_ctx->memsets) {
+        memset(mset.dst, mset.val, mset.n);
+    }
+    compute_ctx->memsets.clear();
 
     ggml_vk_submit(compute_ctx, {});
     ctx->submit_pending = true;
@@ -21230,6 +21308,125 @@ bool vk_prefill_scatter_add_async(ggml_backend_t backend,
     }
     return true;
 }
+
+bool vk_backend_supports_async(ggml_backend_t backend) {
+#if defined(GGML_VULKAN_CHECK_RESULTS)
+    GGML_UNUSED(backend);
+    return false;
+#else
+    if (!backend || !ggml_backend_is_vk(backend)) {
+        return false;
+    }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
+    return ctx && ctx->device && ctx->device->support_async && !vk_perf_logger_enabled;
+#endif
+}
+
+ggml_status vk_graph_record_async(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    if (!backend || !ggml_backend_is_vk(backend) || !cgraph) {
+        return GGML_STATUS_FAILED;
+    }
+    return ggml_vk_guard("vk_graph_record_async", [&] {
+        return ggml_vk_graph_compute_impl(backend, cgraph, /*defer_final_submit=*/true);
+    });
+}
+
+bool vk_batch_timer_begin(ggml_backend_t backend, uint32_t slot) {
+    if (!backend || !ggml_backend_is_vk(backend) || slot >= kVkBatchTimerSlots) {
+        return false;
+    }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
+    if (!ctx || !ctx->device || ctx->device->compute_timestamp_valid_bits == 0) {
+        return false;
+    }
+    const float period = ctx->device->properties.limits.timestampPeriod;
+    if (!(period > 0.0f && std::isfinite(period))) {
+        return false;
+    }
+    if (!ctx->batch_timer_pool) {
+        try {
+            vk::QueryPoolCreateInfo ci;
+            ci.queryType = vk::QueryType::eTimestamp;
+            ci.queryCount = kVkBatchTimerSlots * 2;
+            ctx->batch_timer_pool = ctx->device->device.createQueryPool(ci);
+        } catch (const vk::SystemError &) {
+            return false;
+        }
+    }
+    ggml_vk_submit_transfer_ctx(ctx);
+    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+    if (!compute_ctx || compute_ctx->s == nullptr) {
+        ctx->batch_timer_states[slot] = ggml_backend_vk_context::batch_timer_state::idle;
+        return false;
+    }
+    compute_ctx->s->buffer->buf.resetQueryPool(ctx->batch_timer_pool, slot * 2, 2);
+    compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->batch_timer_pool, slot * 2);
+    ctx->batch_timer_states[slot] = ggml_backend_vk_context::batch_timer_state::begun;
+    return true;
+}
+
+bool vk_batch_timer_end(ggml_backend_t backend, uint32_t slot) {
+    if (!backend || !ggml_backend_is_vk(backend) || slot >= kVkBatchTimerSlots) {
+        return false;
+    }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
+    if (!ctx || !ctx->batch_timer_pool ||
+            ctx->batch_timer_states[slot] != ggml_backend_vk_context::batch_timer_state::begun ||
+            ctx->compute_ctx.expired()) {
+        return false;
+    }
+    vk_context compute_ctx = ctx->compute_ctx.lock();
+    if (!compute_ctx || compute_ctx->s == nullptr) {
+        ctx->batch_timer_states[slot] = ggml_backend_vk_context::batch_timer_state::idle;
+        return false;
+    }
+    compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->batch_timer_pool, slot * 2 + 1);
+    ctx->batch_timer_states[slot] = ggml_backend_vk_context::batch_timer_state::ended;
+    return true;
+}
+
+bool vk_batch_timer_read_us(ggml_backend_t backend, uint32_t slot, double * out_us) {
+    if (out_us) {
+        *out_us = 0.0;
+    }
+    if (!backend || !ggml_backend_is_vk(backend) || !out_us || slot >= kVkBatchTimerSlots) {
+        return false;
+    }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
+    if (!ctx) {
+        return false;
+    }
+    const auto prev = ctx->batch_timer_states[slot];
+    ctx->batch_timer_states[slot] = ggml_backend_vk_context::batch_timer_state::idle;
+    if (prev != ggml_backend_vk_context::batch_timer_state::ended ||
+            !ctx->batch_timer_pool || !ctx->device || ctx->device->compute_timestamp_valid_bits == 0) {
+        return false;
+    }
+    const float period = ctx->device->properties.limits.timestampPeriod;
+    if (!(period > 0.0f && std::isfinite(period))) {
+        return false;
+    }
+    uint64_t ts[2] = { 0, 0 };
+    try {
+        const vk::Result res = ctx->device->device.getQueryPoolResults(
+            ctx->batch_timer_pool, slot * 2, 2, sizeof(ts), ts, sizeof(uint64_t),
+            vk::QueryResultFlagBits::e64);
+        if (res != vk::Result::eSuccess) {
+            return false;
+        }
+    } catch (const vk::SystemError &) {
+        return false;
+    }
+    const uint32_t bits = ctx->device->compute_timestamp_valid_bits;
+    const uint64_t mask = bits >= 64 ? ~uint64_t(0) : ((uint64_t(1) << bits) - 1ULL);
+    const uint64_t delta = ((ts[1] & mask) - (ts[0] & mask)) & mask;
+    const double us = double(delta) * double(period) * 1e-3;
+    if (!std::isfinite(us) || us < 0.0) {
+        return false;
+    }
+    *out_us = us;
+    return true;
+}
 }} // namespace ssd::gpu
 
 static bool ggml_backend_vk_buft_is_host_accessible(ggml_backend_buffer_type_t buft) {
@@ -22841,6 +23038,29 @@ static uint64_t ggml_backend_vk_test_set_max_flops_per_submit(ggml_backend_t bac
     return prev;
 }
 
+static bool ggml_backend_vk_test_batch_timer(ggml_backend_t backend, uint32_t slot, double * out_us) {
+    if (out_us) {
+        *out_us = 0.0;
+    }
+    if (!backend || !ggml_backend_is_vk(backend) || !out_us) {
+        return false;
+    }
+    if (ssd::gpu::vk_batch_timer_begin(backend, ssd::gpu::kVkBatchTimerSlots) ||
+            ssd::gpu::vk_batch_timer_end(backend, ssd::gpu::kVkBatchTimerSlots) ||
+            ssd::gpu::vk_batch_timer_read_us(backend, ssd::gpu::kVkBatchTimerSlots, out_us)) {
+        return false;
+    }
+    if (!ssd::gpu::vk_batch_timer_begin(backend, slot)) {
+        return false;
+    }
+    if (!ssd::gpu::vk_batch_timer_end(backend, slot)) {
+        ggml_backend_vk_synchronize(backend);
+        return false;
+    }
+    ggml_backend_vk_synchronize(backend);
+    return ssd::gpu::vk_batch_timer_read_us(backend, slot, out_us);
+}
+
 static void ggml_backend_vk_test_get_prealloc_sizes(
         ggml_backend_t backend,
         size_t *       size_x,
@@ -23099,6 +23319,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_vk_test_set_max_flops_per_submit") == 0) {
         return (void *) ggml_backend_vk_test_set_max_flops_per_submit;
+    }
+    if (strcmp(name, "ggml_vk_test_batch_timer") == 0) {
+        return (void *) ggml_backend_vk_test_batch_timer;
     }
     if (strcmp(name, "ggml_vk_test_get_prealloc_sizes") == 0) {
         return (void *) ggml_backend_vk_test_get_prealloc_sizes;

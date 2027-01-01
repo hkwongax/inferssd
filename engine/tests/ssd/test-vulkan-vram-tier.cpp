@@ -3319,6 +3319,265 @@ int main() {
         std::printf("  PASS async_prefill_seed_demotion_and_staging_chunks\n");
     }
 
+    // ---- Test 18: Single-submit coalescing, batch timer contract, dual-bank prefill pipelining,
+    //               mid-layer transient failure rollback, and !gpu_acc_ready 1-bank fallback ----
+    {
+        // 18a: Batch timer proc-address contract (out-of-range rejection + finite non-negative sample).
+        using test_batch_timer_fn = bool (*)(ggml_backend_t, uint32_t, double *);
+        ggml_backend_reg_t vk_reg = ggml_backend_dev_backend_reg(device);
+        auto test_timer = vk_reg
+            ? reinterpret_cast<test_batch_timer_fn>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_vk_test_batch_timer"))
+            : nullptr;
+        if (test_timer) {
+            ggml_backend_t vk_be = ggml_backend_dev_init(device, nullptr);
+            if (!vk_be) { fail("18a: failed to initialize Vulkan backend"); }
+            struct be_guard { ggml_backend_t b; ~be_guard() { ggml_backend_free(b); } } bguard{ vk_be };
+            for (uint32_t slot = 0; slot < 2; ++slot) {
+                double us = -1.0;
+                if (!test_timer(vk_be, slot, &us) || !std::isfinite(us) || us < 0.0) {
+                    std::fprintf(stderr, "18a: batch timer slot=%u failed (us=%g)\n", slot, us);
+                    fail("18a: ggml_vk_test_batch_timer returned invalid sample");
+                }
+            }
+        }
+
+        // 18b: 36 resident experts (3 batches: 16 + 16 + 4) + 16 transient experts (4 bank swaps).
+        constexpr int pipe_experts = 52;
+        constexpr int pipe_res = 36;
+        constexpr int pipe_trans = pipe_experts - pipe_res;
+        constexpr int pipe_tokens = 48;
+        constexpr int pipe_nslots = 4;
+        const declared_layout pipe_layout(latent, hidden, pipe_experts, {
+            { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+        });
+        std::vector<std::vector<float>> pup(pipe_experts), pgate(pipe_experts), pdown(pipe_experts);
+        std::vector<uint8_t> pweights(size_t(pipe_experts) * exp0_bytes, 0);
+        for (int e = 0; e < pipe_experts; ++e) {
+            pup[size_t(e)]   = make_normal(size_t(latent) * hidden, 1000 + e);
+            pgate[size_t(e)] = make_normal(size_t(latent) * hidden, 2000 + e);
+            pdown[size_t(e)] = make_normal(size_t(latent) * hidden, 3000 + e);
+            uint8_t * b = pweights.data() + size_t(e) * exp0_bytes;
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, pup[size_t(e)].data(),   b, 0, hidden, latent, nullptr);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, pgate[size_t(e)].data(), b + up0_bytes, 0, hidden, latent, nullptr);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, pdown[size_t(e)].data(), b + up0_bytes + gate0_bytes, 0, latent, hidden, nullptr);
+            decode_q8(b, pup[size_t(e)], hidden, latent);
+            decode_q8(b + up0_bytes, pgate[size_t(e)], hidden, latent);
+            decode_q8(b + up0_bytes + gate0_bytes, pdown[size_t(e)], latent, hidden);
+        }
+        auto prole = [&](int e, int r) -> const void * {
+            const uint8_t * b = pweights.data() + size_t(e) * exp0_bytes;
+            return r == 0 ? b : (r == 1 ? b + up0_bytes : b + up0_bytes + gate0_bytes);
+        };
+
+        ssd::gpu::testing::tier_options pipe_opts = opts;
+        pipe_opts.elastic = true;
+        pipe_opts.demand_reclaim = false;
+        pipe_opts.deferred_upload = false;
+        pipe_opts.async_upload = true;
+        pipe_opts.keep_across_requests = true;
+        pipe_opts.max_slots = pipe_res;
+        void * ptier = provider->testing->create(UINT64_MAX, &pipe_opts, err, sizeof(err));
+        if (!ptier) { fail(err); }
+        struct ptier_guard { const ssd::gpu::provider_v1 * p; void * t; ~ptier_guard() { p->api->destroy(t); } } pguard{ provider, ptier };
+        if (provider->api->declare(ptier, &pipe_layout.c, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve(ptier, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->phase_complete(ptier, 1, err, sizeof(err))) { fail(err); }
+        if (provider->api->begin(ptier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+        int pre_slots = 0;
+        if (provider->elastic->preload_slots(ptier, &pre_slots, err, sizeof(err)) || pre_slots < pipe_res) {
+            std::fprintf(stderr, "18b: preload_slots=%d expected>=%d\n", pre_slots, pipe_res);
+            fail("18b: preload_slots insufficient for 36 resident experts");
+        }
+        for (int e = 0; e < pipe_res; ++e) {
+            ssd_vram_request pr = make_request(0, e, 1.0f, up0_bytes, gate0_bytes, down0_bytes);
+            int copied = 0;
+            if (provider->elastic->preload(ptier, &pr, prole(e, 0), prole(e, 1), prole(e, 2), &copied, err, sizeof(err)) || !copied) {
+                fail("18b: preload failed");
+            }
+        }
+        if (provider->elastic->reserve_pass(ptier, pipe_tokens, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve_accumulate(ptier, pipe_tokens, err, sizeof(err))) { fail(err); }
+        if (!provider->prefill->transient_available(ptier)) { fail("18b: transient scratch unavailable"); }
+
+        std::vector<ssd_vram_request> reqs(pipe_experts);
+        for (int e = 0; e < pipe_experts; ++e) {
+            reqs[size_t(e)] = make_request(0, e, 1.0f, up0_bytes, gate0_bytes, down0_bytes);
+        }
+        const auto px = make_normal(size_t(pipe_tokens) * latent, 4242);
+        std::vector<int32_t> proutes(size_t(pipe_tokens) * pipe_nslots, -1);
+        std::vector<float> pw(size_t(pipe_tokens) * pipe_nslots, 0.0f);
+        for (int t = 0; t < pipe_tokens; ++t) {
+            // Route every resident and every transient expert across multiple tokens.
+            proutes[size_t(t) * pipe_nslots + 0] = t % pipe_res;
+            proutes[size_t(t) * pipe_nslots + 1] = (t + 17) % pipe_res;
+            proutes[size_t(t) * pipe_nslots + 2] = pipe_res + (t % pipe_trans);
+            proutes[size_t(t) * pipe_nslots + 3] = pipe_res + ((t + 7) % pipe_trans);
+            pw[size_t(t) * pipe_nslots + 0] = 0.30f;
+            pw[size_t(t) * pipe_nslots + 1] = 0.25f;
+            pw[size_t(t) * pipe_nslots + 2] = 0.20f;
+            pw[size_t(t) * pipe_nslots + 3] = 0.15f;
+        }
+
+        auto make_pipe_ref = [&](bool quant_x, bool weight_before, const std::vector<int32_t> & routes_in,
+                                 const std::vector<float> & w_in) -> std::vector<float> {
+            std::vector<float> ref(size_t(pipe_tokens) * latent, 0.0f);
+            std::vector<float> d;
+            for (int t = 0; t < pipe_tokens; ++t) {
+                for (int s = 0; s < pipe_nslots; ++s) {
+                    const size_t idx = size_t(t) * pipe_nslots + size_t(s);
+                    const int e = routes_in[idx];
+                    if (e < 0) { continue; }
+                    expert_ref(pup[size_t(e)], pgate[size_t(e)], pdown[size_t(e)],
+                        px.data() + size_t(t) * latent, SSD_VRAM_ACTIVATION_SWIGLU,
+                        0, 0, 0, nullptr, 0, d, quant_x, nullptr, nullptr, nullptr,
+                        weight_before ? w_in[idx] : 1.0f, weight_before);
+                    const float sc = weight_before ? 1.0f : w_in[idx];
+                    for (int c = 0; c < latent; ++c) {
+                        ref[size_t(t) * latent + size_t(c)] += d[size_t(c)] * sc;
+                    }
+                }
+            }
+            return ref;
+        };
+
+        const auto ref_f32 = make_pipe_ref(false, false, proutes, pw);
+        const auto ref_q8  = make_pipe_ref(true, false, proutes, pw);
+        ssd_vram_prefill_launch plaunch = { act_swiglu, nullptr, 0.0f, 1 };
+
+        double pipe_err = 0.0;
+        ssd_vram_prefill_stats pstats = {};
+        for (int pass = 0; pass < 2; ++pass) {
+            std::vector<int> pslots(pipe_experts, -1);
+            if (provider->api->begin(ptier, uint64_t(2 + pass), 0, 0, err, sizeof(err))) { fail(err); }
+            if (provider->prefill->prepare(ptier, reqs.data(), pipe_experts, pslots.data(), err, sizeof(err))) { fail(err); }
+            int hits_seen = 0;
+            stage_tracker tracker;
+            std::vector<ssd_vram_prefill_transient> tr;
+            for (int e = 0; e < pipe_experts; ++e) {
+                if (pslots[size_t(e)] >= 0) { ++hits_seen; continue; }
+                tr.push_back({ e, SSD_VRAM_PREFILL_TRANSIENT_SSD, { prole(e, 0), prole(e, 1), prole(e, 2) }, stage_tracker::call, &tracker });
+            }
+            if (hits_seen != pipe_res || int(tr.size()) != pipe_trans) {
+                std::fprintf(stderr, "18b: pass=%d hits=%d transients=%zu\n", pass, hits_seen, tr.size());
+                fail("18b: unexpected resident/transient split");
+            }
+            std::vector<float> pout(size_t(pipe_tokens) * latent, 0.0f);
+            pstats = {};
+            if (provider->prefill->launch(ptier, px.data(), size_t(latent) * sizeof(float),
+                    proutes.data(), pw.data(), pipe_nslots, pipe_tokens, tr.data(), int(tr.size()),
+                    &plaunch, err, sizeof(err)) ||
+                provider->prefill->finish(ptier, pout.data(), size_t(latent), &pstats, err, sizeof(err))) {
+                fail(err);
+            }
+            if (tracker.released != pipe_trans) {
+                fail("18b: not all transient stage credits were released");
+            }
+            pipe_err = std::min(
+                rel_l2(pout.data(), ref_f32.data(), pout.size()),
+                rel_l2(pout.data(), ref_q8.data(), pout.size()));
+            if (pipe_err > 5e-3) {
+                std::fprintf(stderr, "18b: pass=%d dual-bank prefill rel_l2=%g\n", pass, pipe_err);
+                fail("18b: dual-bank pipelined prefill numerical mismatch");
+            }
+        }
+        if (pstats.gpu_fit_experts <= 0.0 || !std::isfinite(pstats.gpu_fit_us) || pstats.gpu_fit_us <= 0.0 ||
+                !std::isfinite(pstats.total_worker_us)) {
+            std::fprintf(stderr, "18b: fit_experts=%g fit_us=%g worker_us=%g\n",
+                pstats.gpu_fit_experts, pstats.gpu_fit_us, pstats.total_worker_us);
+            fail("18b: warmed dual-bank pass did not report finite positive GPU fit timing");
+        }
+
+        // 18c: Mid-layer transient failure after resident + early transient batches were submitted async.
+        {
+            std::vector<int> pslots(pipe_experts, -1);
+            if (provider->api->begin(ptier, 10, 0, 0, err, sizeof(err))) { fail(err); }
+            if (provider->prefill->prepare(ptier, reqs.data(), pipe_experts, pslots.data(), err, sizeof(err))) { fail(err); }
+            stage_tracker fail_tracker;
+            // Fail the head of the 3rd transient batch (bank 0 reuse) after residents and banks 0/1 ran.
+            fail_tracker.failing = pipe_res + 8;
+            std::vector<ssd_vram_prefill_transient> tr;
+            for (int e = 0; e < pipe_experts; ++e) {
+                if (pslots[size_t(e)] >= 0) { continue; }
+                tr.push_back({ e, SSD_VRAM_PREFILL_TRANSIENT_SSD, { prole(e, 0), prole(e, 1), prole(e, 2) }, stage_tracker::call, &fail_tracker });
+            }
+            std::vector<float> pout(size_t(pipe_tokens) * latent, 0.0f);
+            if (provider->prefill->launch(ptier, px.data(), size_t(latent) * sizeof(float),
+                    proutes.data(), pw.data(), pipe_nslots, pipe_tokens, tr.data(), int(tr.size()),
+                    &plaunch, err, sizeof(err))) {
+                fail(err);
+            }
+            const int frc = provider->prefill->finish(ptier, pout.data(), size_t(latent), nullptr, err, sizeof(err));
+            if (frc == 0) {
+                fail("18c: mid-layer transient stage failure unexpectedly succeeded");
+            }
+            if (fail_tracker.released != int(tr.size())) {
+                std::fprintf(stderr, "18c: released=%d expected=%zu\n", fail_tracker.released, tr.size());
+                fail("18c: mid-layer transient failure leaked stage credits");
+            }
+            // Recovery: next valid prefill layer must succeed cleanly with exact output.
+            std::vector<int> rslots(pipe_experts, -1);
+            if (provider->api->begin(ptier, 11, 0, 0, err, sizeof(err))) { fail(err); }
+            if (provider->prefill->prepare(ptier, reqs.data(), pipe_experts, rslots.data(), err, sizeof(err))) { fail(err); }
+            stage_tracker ok_tracker;
+            std::vector<ssd_vram_prefill_transient> rtr;
+            for (int e = 0; e < pipe_experts; ++e) {
+                if (rslots[size_t(e)] >= 0) { continue; }
+                rtr.push_back({ e, SSD_VRAM_PREFILL_TRANSIENT_SSD, { prole(e, 0), prole(e, 1), prole(e, 2) }, stage_tracker::call, &ok_tracker });
+            }
+            std::fill(pout.begin(), pout.end(), 0.0f);
+            if (provider->prefill->launch(ptier, px.data(), size_t(latent) * sizeof(float),
+                    proutes.data(), pw.data(), pipe_nslots, pipe_tokens, rtr.data(), int(rtr.size()),
+                    &plaunch, err, sizeof(err)) ||
+                provider->prefill->finish(ptier, pout.data(), size_t(latent), nullptr, err, sizeof(err))) {
+                fail(err);
+            }
+            const double rec_err = std::min(
+                rel_l2(pout.data(), ref_f32.data(), pout.size()),
+                rel_l2(pout.data(), ref_q8.data(), pout.size()));
+            if (rec_err > 5e-3 || ok_tracker.released != int(rtr.size())) {
+                fail("18c: recovery prefill after transient failure produced wrong output or leaked credits");
+            }
+        }
+
+        // 18d: Deterministic !gpu_acc_ready 1-bank fallback (weight_before_ffn=1 + duplicate route).
+        {
+            std::vector<int32_t> droutes = proutes;
+            std::vector<float> dw = pw;
+            droutes[0] = 0;
+            droutes[1] = 0;
+            const auto dref_f32 = make_pipe_ref(false, true, droutes, dw);
+            const auto dref_q8  = make_pipe_ref(true, true, droutes, dw);
+            ssd_vram_activation act_wbf = act_swiglu;
+            act_wbf.weight_before_ffn = 1;
+            ssd_vram_prefill_launch wbf_launch = { act_wbf, nullptr, 0.0f, 1 };
+            std::vector<int> dslots(pipe_experts, -1);
+            if (provider->api->begin(ptier, 12, 0, 0, err, sizeof(err))) { fail(err); }
+            if (provider->prefill->prepare(ptier, reqs.data(), pipe_experts, dslots.data(), err, sizeof(err))) { fail(err); }
+            stage_tracker dtracker;
+            std::vector<ssd_vram_prefill_transient> dtr;
+            for (int e = 0; e < pipe_experts; ++e) {
+                if (dslots[size_t(e)] >= 0) { continue; }
+                dtr.push_back({ e, SSD_VRAM_PREFILL_TRANSIENT_SSD, { prole(e, 0), prole(e, 1), prole(e, 2) }, stage_tracker::call, &dtracker });
+            }
+            std::vector<float> dout(size_t(pipe_tokens) * latent, 0.0f);
+            if (provider->prefill->launch(ptier, px.data(), size_t(latent) * sizeof(float),
+                    droutes.data(), dw.data(), pipe_nslots, pipe_tokens, dtr.data(), int(dtr.size()),
+                    &wbf_launch, err, sizeof(err)) ||
+                provider->prefill->finish(ptier, dout.data(), size_t(latent), nullptr, err, sizeof(err))) {
+                fail(err);
+            }
+            const double derr = std::min(
+                rel_l2(dout.data(), dref_f32.data(), dout.size()),
+                rel_l2(dout.data(), dref_q8.data(), dout.size()));
+            if (derr > 5e-3 || dtracker.released != int(dtr.size())) {
+                std::fprintf(stderr, "18d: !gpu_acc_ready fallback rel_l2=%g released=%d\n", derr, dtracker.released);
+                fail("18d: !gpu_acc_ready 1-bank fallback mismatch");
+            }
+        }
+        std::printf("  PASS submit_coalescing_and_dual_bank_pipelining (rel_l2=%.6f fit_us=%.1f)\n",
+            pipe_err, pstats.gpu_fit_us);
+    }
+
     std::printf("VULKAN_VRAM_TIER_PASS prefill_rel_l2=%.6f edge_rel_l2=%.6f copy_gbps=%.2f const8_call_us=%.1f const8_expert_us=%.1f\n",
         pre_err, pre_edge_err, costs.pageable_us_per_mb > 0.0 ? 1e3 / costs.pageable_us_per_mb : 0.0,
         const8_costs.resident_call_us, const8_costs.resident_expert_us);
