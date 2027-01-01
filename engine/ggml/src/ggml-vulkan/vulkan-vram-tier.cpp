@@ -1067,7 +1067,7 @@ struct vk_tier {
             (void) query_effective_free_bytes();
             *out_uncredited_bytes = uncredited_reclaim_bytes;
         }
-        if (!reclaimer_armed || blocks.size() <= 1 || busy()) {
+        if (!reclaimer_armed || (blocks.size() <= 1 && !has_prefill_dual_bank()) || busy()) {
             return 0;
         }
         return prefill_headroom_bytes();
@@ -1403,38 +1403,80 @@ struct vk_tier {
             return 0;
         }
         ++phase_reclaim_requests;
+        size_t freed_dual = 0;
+        auto release_dual_bank_locked = [&]() -> size_t {
+            if (!has_prefill_dual_bank()) { return 0; }
+            uint64_t prev_budget = 0, prev_usage = 0;
+            const bool had_before = primary_heap_budget(&prev_budget, &prev_usage);
+            const size_t dual_bytes = free_prefill_dual_bank(/*sync_backend=*/true);
+            if (dual_bytes > 0) {
+                record_reclaim_telemetry(had_before, prev_budget, prev_usage, dual_bytes);
+                GGML_LOG_INFO("[ssd_vram_elastic] event=reactive_reclaim_dual_bank status=pass generation=%llu "
+                    "request_bytes=%zu freed_bytes=%zu\n",
+                    (unsigned long long) phase_generation, requested, dual_bytes);
+            }
+            return dual_bytes;
+        };
+
         size_t n_blocks = 1;
         if (requested == 0) {
             // Forced single-block reclaim after an actual vkAllocateMemory OOM: invalidate any
-            // previously uncredited telemetry credit that failed to satisfy the driver.
+            // previously uncredited telemetry credit that failed to satisfy the driver, and
+            // release optional Bank 1 before evicting any resident expert block.
             clear_uncredited_reclaim();
-        } else if (!blocks.empty()) {
+            freed_dual = release_dual_bank_locked();
+            if (freed_dual > 0) {
+                *freed = freed_dual;
+                return 1;
+            }
+        } else if (!blocks.empty() || has_prefill_dual_bank()) {
             size_t raw_free = 0, total = 0;
             mem_info(&raw_free, &total);
             if (total > 0) {
-                const size_t free_bytes = query_effective_free_bytes();
-                const size_t reserve = prefill_headroom_bytes();
                 constexpr size_t vk_page_bytes = size_t(2) << 20;
-                const size_t raw_shortfall = ssd::gpu::vk_reclaim_shortfall_bytes(
-                    requested, free_bytes, 0, vk_page_bytes);
-                const size_t full_shortfall = ssd::gpu::vk_reclaim_shortfall_bytes(
-                    requested, free_bytes, reserve, vk_page_bytes);
-                const size_t raw_blocks = raw_shortfall > 0
+                const size_t reserve = prefill_headroom_bytes();
+                auto compute_shortfalls = [&](size_t & raw_sf, size_t & full_sf) {
+                    const size_t free_bytes = query_effective_free_bytes();
+                    raw_sf  = ssd::gpu::vk_reclaim_shortfall_bytes(requested, free_bytes, 0, vk_page_bytes);
+                    full_sf = ssd::gpu::vk_reclaim_shortfall_bytes(requested, free_bytes, reserve, vk_page_bytes);
+                };
+                size_t raw_shortfall = 0, full_shortfall = 0;
+                compute_shortfalls(raw_shortfall, full_shortfall);
+                if (has_prefill_dual_bank() &&
+                        (raw_shortfall > 0 || full_shortfall > 0)) {
+                    freed_dual = release_dual_bank_locked();
+                    if (freed_dual > 0) {
+                        *freed = freed_dual;
+                        compute_shortfalls(raw_shortfall, full_shortfall);
+                    }
+                }
+                const size_t raw_blocks = (raw_shortfall > 0 && !blocks.empty())
                     ? blocks_for_shortfall(raw_shortfall, blocks.size())
                     : 0;
                 const size_t headroom_blocks = (full_shortfall > 0 && blocks.size() > 1)
                     ? blocks_for_shortfall(full_shortfall, blocks.size() - 1)
                     : 0;
                 n_blocks = std::max(raw_blocks, headroom_blocks);
-                if (n_blocks == 0) { return 0; }
+                if (n_blocks == 0) {
+                    return freed_dual > 0 ? 1 : 0;
+                }
+            } else if (has_prefill_dual_bank()) {
+                freed_dual = release_dual_bank_locked();
+                if (freed_dual > 0) {
+                    *freed = freed_dual;
+                    return 1;
+                }
             }
         }
         uint64_t prev_budget = 0, prev_usage = 0;
         const bool had_before = primary_heap_budget(&prev_budget, &prev_usage);
         const uint64_t before = capacity_bytes;
-        if (!reclaim_last_blocks(n_blocks, "oom", true)) { return 0; }
-        *freed = size_t(before - capacity_bytes);
-        record_reclaim_telemetry(had_before, prev_budget, prev_usage, *freed);
+        if (!reclaim_last_blocks(n_blocks, "oom", true)) {
+            return freed_dual > 0 ? 1 : 0;
+        }
+        const size_t block_freed = size_t(before - capacity_bytes);
+        *freed = add_sat(freed_dual, block_freed);
+        record_reclaim_telemetry(had_before, prev_budget, prev_usage, block_freed);
         GGML_LOG_INFO("[ssd_vram_elastic] event=reactive_reclaim status=pass generation=%llu "
             "request_bytes=%zu freed_bytes=%zu below_base=%d\n",
             (unsigned long long) phase_generation, requested, *freed,
