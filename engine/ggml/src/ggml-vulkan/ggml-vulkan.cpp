@@ -8475,6 +8475,7 @@ static void deferred_memset(void * dst, uint32_t val, size_t size, std::vector<v
 
 static std::atomic<size_t> g_vk_sync_staging_test_limit{0};
 static std::atomic<size_t> g_vk_prealloc_test_limit{0};
+static std::atomic<bool>   g_vk_test_disable_batch_timer{false};
 static std::atomic<uint64_t> g_vk_prealloc_test_max_range{0};
 
 static uint64_t ggml_vk_prealloc_max_storage_buffer_range(const vk_device & device) {
@@ -21331,16 +21332,26 @@ ggml_status vk_graph_record_async(ggml_backend_t backend, ggml_cgraph * cgraph) 
     });
 }
 
+static bool ggml_vk_batch_timer_capable(const ggml_backend_vk_context * ctx) {
+    if (g_vk_test_disable_batch_timer.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (!ctx || !ctx->device || ctx->device->compute_timestamp_valid_bits == 0) {
+        return false;
+    }
+    const float period = ctx->device->properties.limits.timestampPeriod;
+    return period > 0.0f && std::isfinite(period);
+}
+
 bool vk_batch_timer_begin(ggml_backend_t backend, uint32_t slot) {
     if (!backend || !ggml_backend_is_vk(backend) || slot >= kVkBatchTimerSlots) {
         return false;
     }
     auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
-    if (!ctx || !ctx->device || ctx->device->compute_timestamp_valid_bits == 0) {
-        return false;
-    }
-    const float period = ctx->device->properties.limits.timestampPeriod;
-    if (!(period > 0.0f && std::isfinite(period))) {
+    if (!ggml_vk_batch_timer_capable(ctx)) {
+        if (ctx) {
+            ctx->batch_timer_states[slot] = ggml_backend_vk_context::batch_timer_state::idle;
+        }
         return false;
     }
     if (!ctx->batch_timer_pool) {
@@ -21399,13 +21410,10 @@ bool vk_batch_timer_read_us(ggml_backend_t backend, uint32_t slot, double * out_
     const auto prev = ctx->batch_timer_states[slot];
     ctx->batch_timer_states[slot] = ggml_backend_vk_context::batch_timer_state::idle;
     if (prev != ggml_backend_vk_context::batch_timer_state::ended ||
-            !ctx->batch_timer_pool || !ctx->device || ctx->device->compute_timestamp_valid_bits == 0) {
+            !ctx->batch_timer_pool || !ggml_vk_batch_timer_capable(ctx)) {
         return false;
     }
     const float period = ctx->device->properties.limits.timestampPeriod;
-    if (!(period > 0.0f && std::isfinite(period))) {
-        return false;
-    }
     uint64_t ts[2] = { 0, 0 };
     try {
         const vk::Result res = ctx->device->device.getQueryPoolResults(
@@ -23038,17 +23046,33 @@ static uint64_t ggml_backend_vk_test_set_max_flops_per_submit(ggml_backend_t bac
     return prev;
 }
 
-static bool ggml_backend_vk_test_batch_timer(ggml_backend_t backend, uint32_t slot, double * out_us) {
+static bool ggml_backend_vk_test_batch_timer(
+        ggml_backend_t backend,
+        uint32_t       slot,
+        double *       out_us,
+        bool *         out_supported) {
     if (out_us) {
         *out_us = 0.0;
     }
-    if (!backend || !ggml_backend_is_vk(backend) || !out_us) {
+    if (out_supported) {
+        *out_supported = false;
+    }
+    if (!backend || !ggml_backend_is_vk(backend) || !out_us || !out_supported) {
         return false;
     }
     if (ssd::gpu::vk_batch_timer_begin(backend, ssd::gpu::kVkBatchTimerSlots) ||
             ssd::gpu::vk_batch_timer_end(backend, ssd::gpu::kVkBatchTimerSlots) ||
             ssd::gpu::vk_batch_timer_read_us(backend, ssd::gpu::kVkBatchTimerSlots, out_us)) {
         return false;
+    }
+    const auto * ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
+    const bool supported = ssd::gpu::ggml_vk_batch_timer_capable(ctx);
+    *out_supported = supported;
+    if (!supported) {
+        return !ssd::gpu::vk_batch_timer_begin(backend, slot) &&
+               !ssd::gpu::vk_batch_timer_end(backend, slot) &&
+               !ssd::gpu::vk_batch_timer_read_us(backend, slot, out_us) &&
+               *out_us == 0.0;
     }
     if (!ssd::gpu::vk_batch_timer_begin(backend, slot)) {
         return false;
@@ -23059,6 +23083,26 @@ static bool ggml_backend_vk_test_batch_timer(ggml_backend_t backend, uint32_t sl
     }
     ggml_backend_vk_synchronize(backend);
     return ssd::gpu::vk_batch_timer_read_us(backend, slot, out_us);
+}
+
+static bool ggml_backend_vk_test_set_batch_timer_disabled(bool disabled) {
+    return g_vk_test_disable_batch_timer.exchange(disabled, std::memory_order_relaxed);
+}
+
+static bool ggml_backend_vk_test_supports_async(ggml_backend_t backend) {
+    return ssd::gpu::vk_backend_supports_async(backend);
+}
+
+static bool ggml_backend_vk_test_get_tier_prefill_state(
+        void *     tier,
+        int *      out_workspace_banks,
+        uint64_t * out_last_async_batches,
+        uint64_t * out_last_sync_batches,
+        uint64_t * out_last_timed_batches,
+        uint64_t * out_last_untimed_batches) {
+    return ssd::gpu::vk_tier_test_get_prefill_state(
+        tier, out_workspace_banks, out_last_async_batches, out_last_sync_batches,
+        out_last_timed_batches, out_last_untimed_batches);
 }
 
 static void ggml_backend_vk_test_get_prealloc_sizes(
@@ -23322,6 +23366,15 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_vk_test_batch_timer") == 0) {
         return (void *) ggml_backend_vk_test_batch_timer;
+    }
+    if (strcmp(name, "ggml_vk_test_set_batch_timer_disabled") == 0) {
+        return (void *) ggml_backend_vk_test_set_batch_timer_disabled;
+    }
+    if (strcmp(name, "ggml_vk_test_supports_async") == 0) {
+        return (void *) ggml_backend_vk_test_supports_async;
+    }
+    if (strcmp(name, "ggml_vk_test_get_tier_prefill_state") == 0) {
+        return (void *) ggml_backend_vk_test_get_tier_prefill_state;
     }
     if (strcmp(name, "ggml_vk_test_get_prealloc_sizes") == 0) {
         return (void *) ggml_backend_vk_test_get_prealloc_sizes;

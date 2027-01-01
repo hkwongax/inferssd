@@ -96,6 +96,15 @@ bool vk_batch_timer_begin(ggml_backend_t backend, uint32_t slot);
 bool vk_batch_timer_end(ggml_backend_t backend, uint32_t slot);
 bool vk_batch_timer_read_us(ggml_backend_t backend, uint32_t slot, double * out_us);
 
+// Test-only inspection of a Vulkan VRAM tier instance's current prefill workspace bank count
+// (1, 2, or -1 if partial Bank 1 buffers remain allocated) and last prefill pass batch breakdown.
+bool vk_tier_test_get_prefill_state(void * tier,
+                                    int * out_workspace_banks,
+                                    uint64_t * out_last_async_batches,
+                                    uint64_t * out_last_sync_batches,
+                                    uint64_t * out_last_timed_batches,
+                                    uint64_t * out_last_untimed_batches);
+
 // Resident VRAM tier provider for discrete Vulkan GPUs. Pass with_dense_transport=false for
 // devices lacking timeline-semaphore async support or CPU/software Vulkan devices.
 const provider_v1 * vulkan_vram_tier_provider(bool with_dense_transport = true);
