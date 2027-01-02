@@ -1250,6 +1250,12 @@ void vk_command_pool::destroy(vk::Device& device) {
     cmd_buffers.clear();
 }
 
+using vk_test_primary_budget_fn = bool (*)(void * userdata, int device_idx, uint64_t freed_bytes,
+    uint64_t * budget_bytes, uint64_t * usage_bytes, uint64_t * heap_size_bytes);
+static std::atomic<bool>     g_vk_test_primary_budget_active{false};
+static std::atomic<int>      g_vk_test_primary_budget_device{-1};
+static std::atomic<uint64_t> g_vk_test_primary_freed_bytes{0};
+
 struct vk_buffer_struct {
     vk::Buffer buffer = VK_NULL_HANDLE;
     vk::DeviceMemory device_memory = VK_NULL_HANDLE;
@@ -1296,6 +1302,12 @@ struct vk_buffer_struct {
         }
         device->device.freeMemory(device_memory);
         device->device.destroyBuffer(buffer);
+        if (g_vk_test_primary_budget_active.load(std::memory_order_acquire) &&
+                device && !device->uma && device_memory && on_primary_heap &&
+                (memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal) &&
+                static_cast<int>(device->idx) == g_vk_test_primary_budget_device.load(std::memory_order_relaxed)) {
+            g_vk_test_primary_freed_bytes.fetch_add(size, std::memory_order_relaxed);
+        }
     }
 };
 
@@ -2476,6 +2488,8 @@ struct ggml_backend_vk_context {
     enum class batch_timer_state : uint8_t { idle = 0, begun, ended };
     vk::QueryPool batch_timer_pool;
     batch_timer_state batch_timer_states[ssd::gpu::kVkBatchTimerSlots] {};
+    uint64_t batch_timer_last_end_ts = 0;
+    bool batch_timer_has_last_end = false;
 
     ggml_abort_callback abort_callback {};
     void * abort_callback_data {};
@@ -3228,14 +3242,59 @@ static uint32_t ggml_vk_select_primary_device_local_heap(
     return UINT32_MAX;
 }
 
+static std::mutex                g_vk_test_primary_budget_mutex;
+static vk_test_primary_budget_fn g_vk_test_primary_budget_fn       = nullptr;
+static void *                    g_vk_test_primary_budget_userdata = nullptr;
+
+static bool ggml_vk_try_test_primary_budget(
+        int        device_idx,
+        uint64_t * budget_bytes,
+        uint64_t * usage_bytes,
+        uint64_t * heap_size_bytes) {
+    if (!g_vk_test_primary_budget_active.load(std::memory_order_acquire) ||
+            device_idx != g_vk_test_primary_budget_device.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    vk_test_primary_budget_fn fn = nullptr;
+    void * userdata = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_vk_test_primary_budget_mutex);
+        fn = g_vk_test_primary_budget_fn;
+        userdata = g_vk_test_primary_budget_userdata;
+    }
+    if (!fn) {
+        return false;
+    }
+    const uint64_t freed = g_vk_test_primary_freed_bytes.load(std::memory_order_relaxed);
+    return fn(userdata, device_idx, freed, budget_bytes, usage_bytes, heap_size_bytes);
+}
+
 static bool ggml_vk_device_local_heap_budget(
         const vk_device & device,
         uint32_t heap_idx,
         uint64_t * budget_bytes,
         uint64_t * usage_bytes,
         bool * is_primary_heap = nullptr) {
-    if (!device || device->uma ||
-        device->idx >= vk_instance.device_supports_membudget.size() ||
+    if (!device || device->uma) {
+        return false;
+    }
+    if (g_vk_test_primary_budget_active.load(std::memory_order_acquire)) {
+        const vk::PhysicalDeviceMemoryProperties mp = device->physical_device.getMemoryProperties();
+        const uint32_t primary_heap = ggml_vk_select_primary_device_local_heap(device, mp);
+        const bool is_primary = (primary_heap == UINT32_MAX || heap_idx == primary_heap);
+        if (is_primary) {
+            uint64_t test_b = 0, test_u = 0, test_size = 0;
+            if (ggml_vk_try_test_primary_budget(static_cast<int>(device->idx), &test_b, &test_u, &test_size)) {
+                *budget_bytes = test_b;
+                *usage_bytes  = test_u;
+                if (is_primary_heap) {
+                    *is_primary_heap = true;
+                }
+                return true;
+            }
+        }
+    }
+    if (device->idx >= vk_instance.device_supports_membudget.size() ||
         !vk_instance.device_supports_membudget[device->idx]) {
         return false;
     }
@@ -3358,16 +3417,13 @@ static bool ggml_vk_admit_device_local_alloc(
                     ? SIZE_MAX
                     : local_uncredited + step_uncredited;
             } else if (local_uncredited > 0) {
-                const uint64_t prev_raw_free = prev_budget > prev_usage ? prev_budget - prev_usage : 0;
-                const uint64_t cur_raw_free  = budget_bytes > usage_bytes ? budget_bytes - usage_bytes : 0;
-                if (cur_raw_free > prev_raw_free) {
-                    const uint64_t gain = cur_raw_free - prev_raw_free;
-                    if (gain > freed) {
-                        const uint64_t catchup = gain - freed;
-                        local_uncredited = catchup >= local_uncredited
-                            ? 0
-                            : local_uncredited - static_cast<size_t>(catchup);
-                    }
+                const uint64_t gain = ssd::gpu::vk_heap_headroom_gain(
+                    prev_budget, prev_usage, budget_bytes, usage_bytes);
+                if (gain > freed) {
+                    const uint64_t catchup = gain - freed;
+                    local_uncredited = catchup >= local_uncredited
+                        ? 0
+                        : local_uncredited - static_cast<size_t>(catchup);
                 }
             }
             // Refresh armed headroom and tier uncredited release credit on each iteration so soft
@@ -16803,6 +16859,7 @@ static void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     if (ctx->batch_timer_pool) {
         ctx->device->device.destroyQueryPool(ctx->batch_timer_pool);
         ctx->batch_timer_pool = vk::QueryPool{};
+        ctx->batch_timer_has_last_end = false;
     }
 
     ggml_vk_destroy_buffer(ctx->prealloc_x);
@@ -17534,6 +17591,7 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         }
         ggml_vk_wait_for_fence(ctx);
         ctx->submit_pending = false;
+        ctx->batch_timer_has_last_end = false;
         if (cmd_buf) {
             cmd_buf->in_use = false;
             cmd_buf->buf.reset();
@@ -20932,8 +20990,19 @@ static bool ggml_vk_query_primary_heap(
         return false;
     }
     const vk_device device = ggml_vk_get_device(static_cast<size_t>(index));
-    if (!device || device->uma ||
-        device->idx >= vk_instance.device_supports_membudget.size() ||
+    if (!device || device->uma) {
+        return false;
+    }
+    if (g_vk_test_primary_budget_active.load(std::memory_order_acquire)) {
+        uint64_t test_b = 0, test_u = 0, test_size = 0;
+        if (ggml_vk_try_test_primary_budget(index, &test_b, &test_u, &test_size)) {
+            if (budget_bytes)    { *budget_bytes    = test_b; }
+            if (usage_bytes)     { *usage_bytes     = test_u; }
+            if (heap_size_bytes) { *heap_size_bytes = test_size > 0 ? test_size : test_b; }
+            return true;
+        }
+    }
+    if (device->idx >= vk_instance.device_supports_membudget.size() ||
         !vk_instance.device_supports_membudget[device->idx]) {
         return false;
     }
@@ -21323,6 +21392,43 @@ bool vk_backend_supports_async(ggml_backend_t backend) {
 #endif
 }
 
+size_t vk_backend_scratch_bytes(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_vk(backend) || !backend->context) {
+        return 0;
+    }
+    const auto * ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
+    const auto add_sat = [](size_t a, size_t b) { return a > SIZE_MAX - b ? SIZE_MAX : a + b; };
+    size_t total = 0;
+    if (ctx->prealloc_x)                { total = add_sat(total, ctx->prealloc_x->size); }
+    if (ctx->prealloc_y)                { total = add_sat(total, ctx->prealloc_y->size); }
+    if (ctx->prealloc_split_k)          { total = add_sat(total, ctx->prealloc_split_k->size); }
+    if (ctx->prealloc_add_rms_partials) { total = add_sat(total, ctx->prealloc_add_rms_partials->size); }
+    return total;
+}
+
+bool vk_event_is_ready(ggml_backend_t backend, ggml_backend_event_t event) {
+    if (!backend || !ggml_backend_is_vk(backend) || !event || !event->context ||
+            event->device != ggml_backend_get_device(backend)) {
+        return false;
+    }
+    const auto * ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
+    const auto * vkev = static_cast<const vk_event *>(event->context);
+    if (!ctx || !ctx->device || !vkev) {
+        return false;
+    }
+    if (!vkev->has_event) {
+        return true;
+    }
+    if (!vkev->tl_semaphore.s) {
+        return false;
+    }
+    try {
+        return ctx->device->device.getSemaphoreCounterValue(vkev->tl_semaphore.s) >= vkev->tl_semaphore.value;
+    } catch (const vk::SystemError &) {
+        return false;
+    }
+}
+
 ggml_status vk_graph_record_async(ggml_backend_t backend, ggml_cgraph * cgraph) {
     if (!backend || !ggml_backend_is_vk(backend) || !cgraph) {
         return GGML_STATUS_FAILED;
@@ -21371,7 +21477,7 @@ bool vk_batch_timer_begin(ggml_backend_t backend, uint32_t slot) {
         return false;
     }
     compute_ctx->s->buffer->buf.resetQueryPool(ctx->batch_timer_pool, slot * 2, 2);
-    compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->batch_timer_pool, slot * 2);
+    compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, ctx->batch_timer_pool, slot * 2);
     ctx->batch_timer_states[slot] = ggml_backend_vk_context::batch_timer_state::begun;
     return true;
 }
@@ -21391,8 +21497,24 @@ bool vk_batch_timer_end(ggml_backend_t backend, uint32_t slot) {
         ctx->batch_timer_states[slot] = ggml_backend_vk_context::batch_timer_state::idle;
         return false;
     }
-    compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->batch_timer_pool, slot * 2 + 1);
+    compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, ctx->batch_timer_pool, slot * 2 + 1);
     ctx->batch_timer_states[slot] = ggml_backend_vk_context::batch_timer_state::ended;
+    return true;
+}
+
+static bool ggml_vk_ts_forward_delta(
+        uint64_t   start_ts,
+        uint64_t   end_ts,
+        uint32_t   bits,
+        uint64_t   mask,
+        uint64_t * out_delta) {
+    const uint64_t delta = (end_ts - start_ts) & mask;
+    const uint64_t half  = bits >= 64 ? (uint64_t(1) << 63) : (uint64_t(1) << (bits - 1));
+    if (delta >= half) {
+        if (out_delta) { *out_delta = 0; }
+        return false;
+    }
+    if (out_delta) { *out_delta = delta; }
     return true;
 }
 
@@ -21427,7 +21549,28 @@ bool vk_batch_timer_read_us(ggml_backend_t backend, uint32_t slot, double * out_
     }
     const uint32_t bits = ctx->device->compute_timestamp_valid_bits;
     const uint64_t mask = bits >= 64 ? ~uint64_t(0) : ((uint64_t(1) << bits) - 1ULL);
-    const uint64_t delta = ((ts[1] & mask) - (ts[0] & mask)) & mask;
+    const uint64_t t0 = ts[0] & mask;
+    const uint64_t t1 = ts[1] & mask;
+    // With eTopOfPipe/eBottomOfPipe timestamps on pipelined FIFO batches, t0 can precede the prior
+    // batch's t1. Clamp the effective begin forward so back-to-back batches telescope without
+    // double-counting overlap, and treat negative skew as zero rather than wrapping to ~0ULL.
+    uint64_t eff_begin = t0;
+    if (ctx->batch_timer_has_last_end) {
+        uint64_t overlap_delta = 0;
+        if (ggml_vk_ts_forward_delta(t0, ctx->batch_timer_last_end_ts, bits, mask, &overlap_delta) &&
+                overlap_delta > 0) {
+            eff_begin = ctx->batch_timer_last_end_ts;
+        }
+    }
+    uint64_t delta = 0;
+    if (!ggml_vk_ts_forward_delta(eff_begin, t1, bits, mask, &delta)) {
+        delta = 0;
+    }
+    if (!ctx->batch_timer_has_last_end ||
+            ggml_vk_ts_forward_delta(ctx->batch_timer_last_end_ts, t1, bits, mask, nullptr)) {
+        ctx->batch_timer_last_end_ts = t1;
+        ctx->batch_timer_has_last_end = true;
+    }
     const double us = double(delta) * double(period) * 1e-3;
     if (!std::isfinite(us) || us < 0.0) {
         return false;
@@ -23099,10 +23242,50 @@ static bool ggml_backend_vk_test_get_tier_prefill_state(
         uint64_t * out_last_async_batches,
         uint64_t * out_last_sync_batches,
         uint64_t * out_last_timed_batches,
-        uint64_t * out_last_untimed_batches) {
+        uint64_t * out_last_untimed_batches,
+        size_t *   out_dual_bank_bytes) {
     return ssd::gpu::vk_tier_test_get_prefill_state(
         tier, out_workspace_banks, out_last_async_batches, out_last_sync_batches,
-        out_last_timed_batches, out_last_untimed_batches);
+        out_last_timed_batches, out_last_untimed_batches, out_dual_bank_bytes);
+}
+
+static void ggml_backend_vk_test_set_primary_heap_budget(
+        int                       device_idx,
+        vk_test_primary_budget_fn fn,
+        void *                    userdata) {
+    std::lock_guard<std::mutex> lock(g_vk_test_primary_budget_mutex);
+    g_vk_test_primary_budget_active.store(false, std::memory_order_release);
+    g_vk_test_primary_budget_fn       = fn;
+    g_vk_test_primary_budget_userdata = userdata;
+    g_vk_test_primary_freed_bytes.store(0, std::memory_order_relaxed);
+    g_vk_test_primary_budget_device.store(fn ? device_idx : -1, std::memory_order_relaxed);
+    if (fn) {
+        g_vk_test_primary_budget_active.store(true, std::memory_order_release);
+    }
+}
+
+static bool ggml_backend_vk_test_admit_primary_heap(
+        ggml_backend_dev_t dev,
+        size_t             need_bytes,
+        bool               strict_budget,
+        size_t *           out_deficit) {
+    if (out_deficit) {
+        *out_deficit = 0;
+    }
+    if (!dev || !dev->context) {
+        return false;
+    }
+    const auto * dev_ctx = static_cast<const ggml_backend_vk_device_context *>(dev->context);
+    const vk_device & device = ggml_vk_get_device(dev_ctx->device);
+    if (!device || device->uma) {
+        return false;
+    }
+    const vk::PhysicalDeviceMemoryProperties mp = device->physical_device.getMemoryProperties();
+    const uint32_t primary_heap = ggml_vk_select_primary_device_local_heap(device, mp);
+    if (primary_heap == UINT32_MAX) {
+        return false;
+    }
+    return ggml_vk_admit_device_local_alloc(device, primary_heap, need_bytes, strict_budget, nullptr, out_deficit);
 }
 
 static void ggml_backend_vk_test_get_prealloc_sizes(
@@ -23375,6 +23558,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_vk_test_get_tier_prefill_state") == 0) {
         return (void *) ggml_backend_vk_test_get_tier_prefill_state;
+    }
+    if (strcmp(name, "ggml_vk_test_set_primary_heap_budget") == 0) {
+        return (void *) ggml_backend_vk_test_set_primary_heap_budget;
+    }
+    if (strcmp(name, "ggml_vk_test_admit_primary_heap") == 0) {
+        return (void *) ggml_backend_vk_test_admit_primary_heap;
     }
     if (strcmp(name, "ggml_vk_test_get_prealloc_sizes") == 0) {
         return (void *) ggml_backend_vk_test_get_prealloc_sizes;

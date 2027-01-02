@@ -15,7 +15,9 @@ namespace ssd { namespace gpu {
 using vk_oom_reclaimer_fn = int (*)(void * userdata, size_t requested_bytes, size_t * freed_bytes);
 // Optional headroom query (bytes of DEVICE_LOCAL budget an armed elastic tier wants kept free
 // after non-tier allocations, e.g. watermark_low_mib = vram.reserve_mib + 256 MiB). Returns 0
-// when disarmed or at its final block. When non-null, `*out_uncredited_bytes` reports bytes
+// when disarmed or at its final block once optional Bank 1 is no longer available (stays non-zero
+// at the final block while optional Bank 1 remains allocated so proactive reclaim can release
+// Bank 1 without touching resident blocks). When non-null, `*out_uncredited_bytes` reports bytes
 // already released during the current prefill phase that lagged driver budget telemetry has not
 // yet credited back to `(heapBudget - heapUsage)`.
 using vk_oom_headroom_fn  = size_t (*)(void * userdata, size_t * out_uncredited_bytes);
@@ -82,6 +84,13 @@ static constexpr uint32_t kVkBatchTimerSlots = 2;
 // timeline-semaphore event pipelining (false on !support_async, perf logger, or check-results builds).
 bool vk_backend_supports_async(ggml_backend_t backend);
 
+// Returns current total allocated bytes of backend's preallocated compute scratch buffers.
+size_t vk_backend_scratch_bytes(ggml_backend_t backend);
+
+// Non-blocking readiness check for a Vulkan timeline-semaphore backend event.
+// Returns false on invalid/null inputs or query errors so callers fall back to blocking wait.
+bool vk_event_is_ready(ggml_backend_t backend, ggml_backend_event_t event);
+
 // Records cgraph into backend's open compute command buffer without closing/submitting on
 // last_node, suppressing node/byte/flops_submit/almost_ready splits while keeping pre_flush
 // pacing on max_flops_per_submit overflow.
@@ -90,20 +99,23 @@ bool vk_backend_supports_async(ggml_backend_t backend);
 // Requires no abort_callback on the private tier backend (an abort triggers full sync+cleanup).
 ggml_status vk_graph_record_async(ggml_backend_t backend, ggml_cgraph * cgraph);
 
-// Records a GPU timestamp begin/end pair (Vulkan 1.0 command-buffer query reset + eAllCommands)
-// into the backend's open compute command buffer. Read back after event_synchronize without eWait.
+// Records a GPU timestamp begin/end pair (Vulkan 1.0 command-buffer query reset + eTopOfPipe/eBottomOfPipe)
+// into the backend's open compute command buffer. Read back in FIFO submission order after event_synchronize
+// without eWait; marginal delta clamps overlap against the previous batch end and rejects negative skew.
 bool vk_batch_timer_begin(ggml_backend_t backend, uint32_t slot);
 bool vk_batch_timer_end(ggml_backend_t backend, uint32_t slot);
 bool vk_batch_timer_read_us(ggml_backend_t backend, uint32_t slot, double * out_us);
 
 // Test-only inspection of a Vulkan VRAM tier instance's current prefill workspace bank count
-// (1, 2, or -1 if partial Bank 1 buffers remain allocated) and last prefill pass batch breakdown.
+// (1, 2, or -1 if partial Bank 1 buffers remain allocated), last prefill pass batch breakdown,
+// and optional live Bank 1 byte size.
 bool vk_tier_test_get_prefill_state(void * tier,
                                     int * out_workspace_banks,
                                     uint64_t * out_last_async_batches,
                                     uint64_t * out_last_sync_batches,
                                     uint64_t * out_last_timed_batches,
-                                    uint64_t * out_last_untimed_batches);
+                                    uint64_t * out_last_untimed_batches,
+                                    size_t * out_dual_bank_bytes = nullptr);
 
 // Resident VRAM tier provider for discrete Vulkan GPUs. Pass with_dense_transport=false for
 // devices lacking timeline-semaphore async support or CPU/software Vulkan devices.

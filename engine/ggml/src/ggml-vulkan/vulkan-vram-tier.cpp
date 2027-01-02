@@ -331,6 +331,8 @@ struct vk_tier {
     uint64_t prefill_layers_total = 0, prefill_batches_total = 0;
     double   prefill_x_up_us_total = 0, prefill_fill_us_total = 0, prefill_comp_us_total = 0;
     double   prefill_d2h_us_total = 0, prefill_cpu_add_us_total = 0, prefill_out_add_us_total = 0;
+    double   prefill_layer_comp_us = 0.0, prefill_layer_fill_us = 0.0;
+    uint64_t prefill_layer_async_batches = 0, prefill_next_batch_seq = 1;
 
     // Prefill seeding (ssd_vram_prefill_api v10).
     struct pending_seed {
@@ -1020,16 +1022,13 @@ struct vk_tier {
                 ? SIZE_MAX
                 : uncredited_reclaim_bytes + step_uncredited;
         } else if (uncredited_reclaim_bytes > 0) {
-            const uint64_t prev_raw_free = prev_budget > prev_usage ? prev_budget - prev_usage : 0;
-            const uint64_t cur_raw_free  = cur_budget > cur_usage ? cur_budget - cur_usage : 0;
-            if (cur_raw_free > prev_raw_free) {
-                const uint64_t gain = cur_raw_free - prev_raw_free;
-                if (gain > freed_bytes) {
-                    const uint64_t catchup = gain - freed_bytes;
-                    uncredited_reclaim_bytes = catchup >= uncredited_reclaim_bytes
-                        ? 0
-                        : uncredited_reclaim_bytes - static_cast<size_t>(catchup);
-                }
+            const uint64_t gain = ssd::gpu::vk_heap_headroom_gain(
+                prev_budget, prev_usage, cur_budget, cur_usage);
+            if (gain > freed_bytes) {
+                const uint64_t catchup = gain - freed_bytes;
+                uncredited_reclaim_bytes = catchup >= uncredited_reclaim_bytes
+                    ? 0
+                    : uncredited_reclaim_bytes - static_cast<size_t>(catchup);
             }
         }
         uncredited_last_budget = cur_budget;
@@ -1067,7 +1066,7 @@ struct vk_tier {
             (void) query_effective_free_bytes();
             *out_uncredited_bytes = uncredited_reclaim_bytes;
         }
-        if (!reclaimer_armed || (blocks.size() <= 1 && !has_prefill_dual_bank()) || busy()) {
+        if (!reclaimer_armed || busy() || (blocks.size() <= 1 && !has_prefill_dual_bank())) {
             return 0;
         }
         return prefill_headroom_bytes();
@@ -1403,7 +1402,6 @@ struct vk_tier {
             return 0;
         }
         ++phase_reclaim_requests;
-        size_t freed_dual = 0;
         auto release_dual_bank_locked = [&]() -> size_t {
             if (!has_prefill_dual_bank()) { return 0; }
             uint64_t prev_budget = 0, prev_usage = 0;
@@ -1424,7 +1422,7 @@ struct vk_tier {
             // previously uncredited telemetry credit that failed to satisfy the driver, and
             // release optional Bank 1 before evicting any resident expert block.
             clear_uncredited_reclaim();
-            freed_dual = release_dual_bank_locked();
+            const size_t freed_dual = release_dual_bank_locked();
             if (freed_dual > 0) {
                 *freed = freed_dual;
                 return 1;
@@ -1444,11 +1442,15 @@ struct vk_tier {
                 compute_shortfalls(raw_shortfall, full_shortfall);
                 if (has_prefill_dual_bank() &&
                         (raw_shortfall > 0 || full_shortfall > 0)) {
-                    freed_dual = release_dual_bank_locked();
+                    const size_t freed_dual = release_dual_bank_locked();
                     if (freed_dual > 0) {
+                        // Return immediately so ggml_vk_admit_device_local_alloc refreshes
+                        // (budget, usage), credits lagged frees, and recomputes reclaim_req from
+                        // the original need_bytes without double-counting any pre-existing overage.
                         *freed = freed_dual;
-                        compute_shortfalls(raw_shortfall, full_shortfall);
+                        return 1;
                     }
+                    compute_shortfalls(raw_shortfall, full_shortfall);
                 }
                 const size_t raw_blocks = (raw_shortfall > 0 && !blocks.empty())
                     ? blocks_for_shortfall(raw_shortfall, blocks.size())
@@ -1458,10 +1460,10 @@ struct vk_tier {
                     : 0;
                 n_blocks = std::max(raw_blocks, headroom_blocks);
                 if (n_blocks == 0) {
-                    return freed_dual > 0 ? 1 : 0;
+                    return 0;
                 }
             } else if (has_prefill_dual_bank()) {
-                freed_dual = release_dual_bank_locked();
+                const size_t freed_dual = release_dual_bank_locked();
                 if (freed_dual > 0) {
                     *freed = freed_dual;
                     return 1;
@@ -1472,10 +1474,10 @@ struct vk_tier {
         const bool had_before = primary_heap_budget(&prev_budget, &prev_usage);
         const uint64_t before = capacity_bytes;
         if (!reclaim_last_blocks(n_blocks, "oom", true)) {
-            return freed_dual > 0 ? 1 : 0;
+            return 0;
         }
         const size_t block_freed = size_t(before - capacity_bytes);
-        *freed = add_sat(freed_dual, block_freed);
+        *freed = block_freed;
         record_reclaim_telemetry(had_before, prev_budget, prev_usage, block_freed);
         GGML_LOG_INFO("[ssd_vram_elastic] event=reactive_reclaim status=pass generation=%llu "
             "request_bytes=%zu freed_bytes=%zu below_base=%d\n",
@@ -2980,6 +2982,7 @@ struct vk_tier {
         bool active = false;
         bool timed = false;
         bool fit_eligible = false;
+        uint64_t seq = 0;
         double enqueue_us = 0.0;
         size_t count = 0;
         uint64_t rows = 0;
@@ -2994,10 +2997,12 @@ struct vk_tier {
             prefill_job_stats.gpu_fit_routes += double(pb.rows);
             prefill_job_stats.gpu_fit_routes_sq += pb.rows_sq;
         }
+        prefill_layer_comp_us += comp_us;
         prefill_comp_us_total += comp_us;
         std::lock_guard<std::mutex> lock(mutex);
         compute_us += comp_us;
         if (async_batch) {
+            ++prefill_layer_async_batches;
             ++prefill_last_async_batches;
             if (fit_ok) {
                 ++prefill_last_timed_batches;
@@ -3013,6 +3018,12 @@ struct vk_tier {
         if (bank < 0 || size_t(bank) >= prefill_workspace_banks || !pending_banks[bank].active) {
             return;
         }
+        // Always reap pending banks in FIFO submission order so marginal GPU timestamps
+        // (eTopOfPipe/eBottomOfPipe) telescope cleanly without extra queue waits.
+        const int other = bank ^ 1;
+        if (pending_banks[other].active && pending_banks[other].seq < pending_banks[bank].seq) {
+            wait_prefill_bank(other, pending_banks, fit);
+        }
         const prefill_pending_batch pb = pending_banks[bank];
         pending_banks[bank] = {};
         const auto wait_start = clock_type::now();
@@ -3020,12 +3031,26 @@ struct vk_tier {
             ggml_backend_event_synchronize(prefill_bank_event[bank]);
         }
         const double event_wait_us = micros(wait_start);
-        double comp_us = 0.0;
-        const bool timer_ok = pb.timed && vk_batch_timer_read_us(backend, uint32_t(bank), &comp_us);
-        if (!timer_ok) {
-            comp_us = pb.enqueue_us + event_wait_us;
-        }
+        double gpu_us = 0.0;
+        const bool timer_ok = pb.timed && vk_batch_timer_read_us(backend, uint32_t(bank), &gpu_us);
+        // In 2-bank pipelined mode, CPU command recording/submission (enqueue_us) overlaps the
+        // previous bank's GPU execution, so each batch's steady-state GPU-lane service time is
+        // max(gpu_us, enqueue_us). GPU-only timestamps underprice CPU-record-bound batches.
+        const double comp_us = timer_ok
+            ? std::max(gpu_us, pb.enqueue_us)
+            : (pb.enqueue_us + event_wait_us);
         record_prefill_fit(pb, comp_us, fit, timer_ok, /*async_batch=*/true);
+    }
+
+    void drain_prefill_banks(prefill_pending_batch * pending_banks, batch_fit & fit) {
+        if (pending_banks[0].active && pending_banks[1].active &&
+                pending_banks[1].seq < pending_banks[0].seq) {
+            wait_prefill_bank(1, pending_banks, fit);
+            wait_prefill_bank(0, pending_banks, fit);
+        } else {
+            wait_prefill_bank(0, pending_banks, fit);
+            wait_prefill_bank(1, pending_banks, fit);
+        }
     }
 
     // Returns the bank index left asynchronously in flight when dual-bank pipelining submits,
@@ -3094,8 +3119,7 @@ struct vk_tier {
             return free_vram;
         };
         auto drop_dual_bank = [&]() {
-            wait_prefill_bank(0, pending_banks, fit);
-            wait_prefill_bank(1, pending_banks, fit);
+            drain_prefill_banks(pending_banks, fit);
             release_prefill_dual_bank(/*sync_backend=*/true);
             dual_bank_ref = false;
         };
@@ -3499,6 +3523,7 @@ struct vk_tier {
         const double fill_us = micros(fill_start);
 
         const auto compute_start = clock_type::now();
+        const size_t scratch_before = vk_backend_scratch_bytes(backend);
         if (!reserve_backend_graph(graph)) {
             if (has_prefill_dual_bank()) {
                 drop_dual_bank();
@@ -3514,7 +3539,9 @@ struct vk_tier {
                 throw std::runtime_error("Vulkan VRAM tier prefill graph execution failed");
             }
         }
-        if (has_prefill_dual_bank() && query_primary_free() < dual_bank_floor) {
+        if (has_prefill_dual_bank() &&
+                vk_backend_scratch_bytes(backend) > scratch_before &&
+                query_primary_free() < dual_bank_floor) {
             drop_dual_bank();
             if (bank == 1) {
                 owner.reset();
@@ -3553,8 +3580,9 @@ struct vk_tier {
                 const bool timer_ok = timer_begun && vk_batch_timer_end(backend, uint32_t(bank));
                 ggml_backend_event_record(prefill_bank_event[bank], backend);
                 const double enqueue_us = micros(compute_start);
-                pending_banks[bank] = { true, timer_ok, !new_shapes, enqueue_us, count, batch_rows, batch_rows_sq };
+                pending_banks[bank] = { true, timer_ok, !new_shapes, prefill_next_batch_seq++, enqueue_us, count, batch_rows, batch_rows_sq };
                 prefill_job_stats.engine_overhead_us += fill_us;
+                prefill_layer_fill_us += fill_us;
                 ++prefill_batches_total;
                 prefill_fill_us_total += fill_us;
                 return bank;
@@ -3600,9 +3628,10 @@ struct vk_tier {
             add_us = micros(add_start);
         }
 
-        const prefill_pending_batch sync_pb = { false, false, !new_shapes, comp_us, count, batch_rows, batch_rows_sq };
+        const prefill_pending_batch sync_pb = { false, false, !new_shapes, 0, comp_us, count, batch_rows, batch_rows_sq };
         record_prefill_fit(sync_pb, comp_us, fit, true, /*async_batch=*/false);
         prefill_job_stats.engine_overhead_us += fill_us + add_us;
+        prefill_layer_fill_us += fill_us;
         ++prefill_batches_total;
         prefill_fill_us_total += fill_us;
         prefill_cpu_add_us_total += add_us;
@@ -3861,6 +3890,10 @@ struct vk_tier {
         prefill_active_tokens.clear();
         prefill_used_gpu_acc = false;
         prefill_acc_compact = false;
+        prefill_layer_comp_us = 0.0;
+        prefill_layer_fill_us = 0.0;
+        prefill_layer_async_batches = 0;
+        prefill_next_batch_seq = 1;
         {
             std::lock_guard<std::mutex> lock(mutex);
             prefill_last_async_batches = 0;
@@ -3922,8 +3955,7 @@ struct vk_tier {
             ~gpu_drain_guard() {
                 if (!self->backend) { return; }
                 const bool had_pending = pending[0].active || pending[1].active;
-                self->wait_prefill_bank(0, pending, *fit_ptr);
-                self->wait_prefill_bank(1, pending, *fit_ptr);
+                self->drain_prefill_banks(pending, *fit_ptr);
                 if (!synced || had_pending) {
                     ggml_backend_synchronize(self->backend);
                 }
@@ -3997,6 +4029,7 @@ struct vk_tier {
         }
 
         // 1. Resident VRAM hits (already in VRAM, zero upload, ping-pong workspace banks 0/1).
+        const auto exec_start = clock_type::now();
         int res_bank = 0;
         for (size_t i = 0; i < residents.size() && local_failure.empty();) {
             try {
@@ -4027,10 +4060,13 @@ struct vk_tier {
             }
         }
 
-        // 2. Transient experts: ping-pong transient weight bank 0/1 with upload_thread, and
-        // when dual_bank is active, match compute workspace bank to stage_bank so the ready
-        // batch launches immediately while the alternate transient bank drains and refills.
+        // 2. Transient experts: ping-pong transient weight bank 0/1 with upload_thread while
+        // continuing workspace bank alternation from res_bank so resident->transient handoff
+        // never stalls on the newest resident batch and reaping stays strictly FIFO.
+        int compute_bank = res_bank;
         int stage_reader_bank[prefill_workspace_banks] = { -1, -1 };
+        double layer_stage_wait_non_read_us = 0.0;
+        double layer_worker_read_wait_us = 0.0;
         while (staged_in_flight) {
             std::vector<prefill_expert_job> tjobs;
             size_t consumed = 0;
@@ -4039,7 +4075,8 @@ struct vk_tier {
             const auto wait_start = clock_type::now();
             wait_prefill_stage(tjobs, consumed, stage_err, stage_read_wait_us);
             const double wait_wall_us = micros(wait_start);
-            prefill_job_stats.transient_wait_us += std::max(0.0, wait_wall_us - stage_read_wait_us);
+            layer_worker_read_wait_us += std::min(wait_wall_us, stage_read_wait_us);
+            layer_stage_wait_non_read_us += std::max(0.0, wait_wall_us - stage_read_wait_us);
             staged_in_flight = false;
             if (!stage_err.empty() && local_failure.empty()) { local_failure = std::move(stage_err); }
             next += consumed;
@@ -4047,36 +4084,45 @@ struct vk_tier {
             const int next_stage_bank = stage_bank ^ 1;
             const bool need_next_stage = local_failure.empty() && next < prefill_transient.size();
 
-            // In 1-bank sync mode, kick off the next upload before the blocking compute call.
-            if (need_next_stage && !dual_bank) {
-                if (stage_reader_bank[next_stage_bank] >= 0) {
-                    wait_prefill_bank(stage_reader_bank[next_stage_bank], pending_banks, fit);
-                    stage_reader_bank[next_stage_bank] = -1;
-                }
+            // In 1-bank mode, or in 2-bank mode when next_stage_bank's last GPU reader is already
+            // complete (upload-bound regime), start the next H2D upload before building/recording
+            // stage_bank so CPU recording overlaps the transfer instead of serializing behind it.
+            const int reader_b = stage_reader_bank[next_stage_bank];
+            const bool next_bank_ready = (reader_b < 0) ||
+                size_t(reader_b) >= prefill_workspace_banks ||
+                !pending_banks[reader_b].active ||
+                (prefill_bank_event[reader_b] && vk_event_is_ready(backend, prefill_bank_event[reader_b]));
+            if (need_next_stage && (!dual_bank || next_bank_ready)) {
                 start_prefill_stage(next_stage_bank, next, row_limit, &fmt, &req_rows, &req_weights);
                 staged_in_flight = true;
+                if (reader_b >= 0) {
+                    stage_reader_bank[next_stage_bank] = -1;
+                    wait_prefill_bank(reader_b, pending_banks, fit);
+                }
             }
 
             if (local_failure.empty() && !tjobs.empty()) {
                 try {
                     if (tjobs.size() == 1 && tjobs[0].rows.size() > row_limit) {
-                        const int cb = dual_bank ? stage_bank : 0;
+                        const int cb = dual_bank ? compute_bank : 0;
                         const int used_bank = run_single_job_chunked(tjobs[0], fit, gpu_gather_ready, gpu_acc_ready,
                             gpu_post_ready, acc_rows, cb, dual_bank, pending_banks);
                         if (used_bank >= 0 && pending_banks[used_bank].active) {
                             stage_reader_bank[stage_bank] = used_bank;
+                            compute_bank = used_bank ^ 1;
                         } else {
                             stage_reader_bank[0] = stage_reader_bank[1] = -1;
                         }
                     } else {
                         std::vector<size_t> starts(tjobs.size(), 0), counts(tjobs.size());
                         for (size_t k = 0; k < tjobs.size(); ++k) { counts[k] = tjobs[k].rows.size(); }
-                        const int cb = dual_bank ? stage_bank : 0;
+                        const int cb = dual_bank ? compute_bank : 0;
                         wait_prefill_bank(cb, pending_banks, fit);
                         const int used_bank = run_prefill_batch(tjobs.data(), tjobs.size(), starts.data(), counts.data(), fit,
                             gpu_gather_ready, gpu_acc_ready, gpu_post_ready, acc_rows, cb, dual_bank, pending_banks);
                         if (used_bank >= 0 && pending_banks[used_bank].active) {
                             stage_reader_bank[stage_bank] = used_bank;
+                            compute_bank = used_bank ^ 1;
                         } else {
                             stage_reader_bank[0] = stage_reader_bank[1] = -1;
                         }
@@ -4086,8 +4132,9 @@ struct vk_tier {
                 }
             }
 
-            // In dual-bank mode, launch stage_bank first so draining next_stage_bank overlaps GPU execution.
-            if (need_next_stage && !staged_in_flight) {
+            // Compute-bound fallback: next_stage_bank's GPU reader was still running above, so
+            // launch stage_bank first and drain next_stage_bank while GPU executes stage_bank.
+            if (local_failure.empty() && need_next_stage && !staged_in_flight) {
                 if (stage_reader_bank[next_stage_bank] >= 0) {
                     wait_prefill_bank(stage_reader_bank[next_stage_bank], pending_banks, fit);
                     stage_reader_bank[next_stage_bank] = -1;
@@ -4107,13 +4154,23 @@ struct vk_tier {
             }
         }
 
-        // Drain all in-flight batches and finalize the compute context before timing D2H readback.
-        wait_prefill_bank(0, pending_banks, fit);
-        wait_prefill_bank(1, pending_banks, fit);
+        // Drain all in-flight batches in FIFO order and finalize the compute context before timing D2H readback.
+        drain_prefill_banks(pending_banks, fit);
         if (backend) {
             ggml_backend_synchronize(backend);
         }
         gpu_guard.synced = true;
+
+        if (!prefill_transient.empty()) {
+            if (prefill_layer_async_batches > 0) {
+                const double exec_span_us = micros(exec_start);
+                const double unhidden_wait_us = std::max(0.0,
+                    exec_span_us - prefill_layer_comp_us - prefill_layer_fill_us - layer_worker_read_wait_us);
+                prefill_job_stats.transient_wait_us += std::min(layer_stage_wait_non_read_us, unhidden_wait_us);
+            } else {
+                prefill_job_stats.transient_wait_us += layer_stage_wait_non_read_us;
+            }
+        }
 
         // Single per-layer D2H readback of the accumulated [latent, acc_rows] GPU buffer.
         // read_buffer() with a pinned host destination uses zero-copy DMA on the Vulkan
@@ -6227,9 +6284,11 @@ bool vk_tier_test_get_prefill_state(void * tier,
                                     uint64_t * out_last_async_batches,
                                     uint64_t * out_last_sync_batches,
                                     uint64_t * out_last_timed_batches,
-                                    uint64_t * out_last_untimed_batches) {
+                                    uint64_t * out_last_untimed_batches,
+                                    size_t * out_dual_bank_bytes) {
     if (!tier) { return false; }
     auto * t = static_cast<vk_tier *>(tier);
+    std::lock_guard<std::mutex> llock(t->lifecycle_mutex);
     std::lock_guard<std::mutex> lock(t->mutex);
     if (out_workspace_banks) {
         *out_workspace_banks = t->prefill_dual_bank_ready
@@ -6240,6 +6299,7 @@ bool vk_tier_test_get_prefill_state(void * tier,
     if (out_last_sync_batches)    { *out_last_sync_batches    = t->prefill_last_sync_batches; }
     if (out_last_timed_batches)   { *out_last_timed_batches   = t->prefill_last_timed_batches; }
     if (out_last_untimed_batches) { *out_last_untimed_batches = t->prefill_last_untimed_batches; }
+    if (out_dual_bank_bytes)      { *out_dual_bank_bytes      = t->prefill_dual_bank_bytes(); }
     return true;
 }
 
