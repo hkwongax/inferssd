@@ -3884,7 +3884,27 @@ int main() {
                 }
                 if (provider->elastic->reserve_pass(guard.t, gb_tokens, err, sizeof(err))) { fail(err); }
                 if (provider->elastic->reserve_accumulate(guard.t, gb_tokens, err, sizeof(err))) { fail(err); }
-                if (disarm_phase && provider->elastic->phase_complete(guard.t, 0, err, sizeof(err))) { fail(err); }
+                int banks = 0;
+                size_t bank1_b = 0;
+                if (!get_prefill_state(guard.t, &banks, nullptr, nullptr, nullptr, nullptr, &bank1_b) ||
+                        banks != 1 || bank1_b != 0) {
+                    std::fprintf(stderr, "%s: expected Bank 1 deferred while armed (banks=%d bank1=%zu)\n",
+                        label, banks, bank1_b);
+                    fail("18e/18f: reserve_pass speculatively allocated Bank 1 before phase_complete(false)");
+                }
+                if (provider->elastic->phase_complete(guard.t, 0, err, sizeof(err))) { fail(err); }
+                if (!get_prefill_state(guard.t, &banks, nullptr, nullptr, nullptr, nullptr, &bank1_b) || banks != 2) {
+                    std::fprintf(stderr, "%s: expected workspace_banks=2 after phase_complete(false), got %d\n", label, banks);
+                    fail("18e/18f: post-settlement phase_complete(false) did not engage 2-bank workspace");
+                }
+                if (!disarm_phase) {
+                    // Re-arm for a subsequent prefill phase while Bank 1 from the prior pass is live.
+                    if (provider->api->begin(guard.t, 2, 0, 0, err, sizeof(err))) { fail(err); }
+                    if (!get_prefill_state(guard.t, &banks, nullptr, nullptr, nullptr, nullptr, &bank1_b) || banks != 2) {
+                        std::fprintf(stderr, "%s: expected live Bank 1 preserved on re-arm, got banks=%d\n", label, banks);
+                        fail("18e/18f: re-arming prefill phase dropped live Bank 1 unexpectedly");
+                    }
+                }
                 out_bytes_init = provider->policy->device_bytes(guard.t);
                 out_empty_init = 0;
                 if (provider->elastic->preload_slots(guard.t, &out_empty_init, err, sizeof(err)) ||
@@ -3892,12 +3912,6 @@ int main() {
                     std::fprintf(stderr, "%s: unexpected state bytes=%llu empty_slots=%d expected=%zu\n",
                         label, (unsigned long long) out_bytes_init, out_empty_init, max_slots_val - 4);
                     fail("18e/18f: unexpected initial elastic capacity after preload");
-                }
-                int banks = 0;
-                size_t bank1_b = 0;
-                if (!get_prefill_state(guard.t, &banks, nullptr, nullptr, nullptr, nullptr, &bank1_b) || banks != 2) {
-                    std::fprintf(stderr, "%s: expected workspace_banks=2 after reserve_pass, got %d\n", label, banks);
-                    fail("18e/18f: initial reservation did not engage 2-bank workspace");
                 }
                 if (out_bank1_bytes) { *out_bank1_bytes = bank1_b; }
             };
@@ -3940,13 +3954,15 @@ int main() {
                 const float gb_act = (gb_ug / (1.0f + std::exp(-gb_ug))) * gb_ug;
                 const float gb_expected = 32.0f * gb_w_val * gb_act;
                 const float gb_tol = 0.02f * gb_expected;
+                ssd_vram_activation act_gb_swiglu = {};
+                act_gb_swiglu.kind = SSD_VRAM_ACTIVATION_SWIGLU;
                 ssd_vram_activation act_post_clamp = {};
                 act_post_clamp.kind = SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP;
                 act_post_clamp.swiglu_limit = 7.0f;
-                ssd_vram_prefill_launch pc_launch = { act_post_clamp, nullptr, 0.0f, 1 };
 
-                auto run_growth_pass = [&](void * tier_ptr, int num_experts, int & out_banks,
-                                           uint64_t * out_async, uint64_t * out_sync) {
+                auto run_gb_pass = [&](void * tier_ptr, int num_experts, const ssd_vram_activation & act,
+                                       int & out_banks, uint64_t * out_async, uint64_t * out_sync) {
+                    ssd_vram_prefill_launch gb_launch = { act, nullptr, 0.0f, 1 };
                     std::vector<ssd_vram_request> greqs(static_cast<size_t>(num_experts));
                     for (int e = 0; e < num_experts; ++e) {
                         greqs[size_t(e)] = make_request(0, e, 1.0f, gb_up_bytes, gb_gate_bytes, gb_down_bytes);
@@ -3977,7 +3993,7 @@ int main() {
                     }
                     std::fill(gb_out.begin(), gb_out.end(), 0.0f);
                     if (provider->prefill->launch(tier_ptr, gb_x.data(), size_t(gb_latent) * sizeof(float),
-                            groutes.data(), gw.data(), 2, gb_tokens, nullptr, 0, &pc_launch, err, sizeof(err)) ||
+                            groutes.data(), gw.data(), 2, gb_tokens, nullptr, 0, &gb_launch, err, sizeof(err)) ||
                         provider->prefill->finish(tier_ptr, gb_out.data(), size_t(gb_latent), nullptr, err, sizeof(err))) {
                         fail(err);
                     }
@@ -3986,16 +4002,111 @@ int main() {
                         for (int c = 0; c < gb_latent; ++c) {
                             if (!std::isfinite(row[c]) || std::fabs(row[c] - gb_expected) > gb_tol) {
                                 std::fprintf(stderr, "18e: tok=%d col=%d got=%g expected=%g\n", t, c, row[c], gb_expected);
-                                fail("18e: SWIGLU_POST_CLAMP growth pass numerical mismatch");
+                                fail("18e: grouped prefill pass numerical mismatch");
                             }
                         }
                     }
                     if (!get_prefill_state(tier_ptr, &out_banks, out_async, out_sync, nullptr, nullptr, nullptr)) {
-                        fail("18e: failed to inspect tier prefill state after growth pass");
+                        fail("18e: failed to inspect tier prefill state after pass");
                     }
                 };
+                auto run_growth_pass = [&](void * tier_ptr, int num_experts, int & out_banks,
+                                           uint64_t * out_async, uint64_t * out_sync) {
+                    run_gb_pass(tier_ptr, num_experts, act_post_clamp, out_banks, out_async, out_sync);
+                };
 
-                size_t free_18e0 = 0, free_18e1 = 0, free_18e2 = 0;
+                size_t free_18e_defer = 0, free_18e0 = 0, free_18e1 = 0, free_18e2 = 0;
+                const size_t baseline_defer = query_heap_free();
+
+                // 18e-defer: Armed reserve_pass defers optional Bank 1 until phase_complete(false) so
+                //            graph allocation does not speculatively allocate and reclaim Bank 1.
+                //   Subcase A: Pre-graph headroom (~384 MiB > ~340 MiB) would have allocated Bank 1 eagerly,
+                //              but armed 96 MiB graph alloc leaves ~288 MiB (above 256 MiB floor, below
+                //              ~340 MiB dual-bank threshold): zero block evictions, phase_complete(false)
+                //              cleanly skips Bank 1 (banks=1), and blocking 1-bank SWIGLU pass is exact.
+                {
+                    filler_and_tier_guard g{ provider, nullptr, {} };
+                    const ssd::gpu::testing::tier_options gb_opts = make_gb_opts(gb_experts);
+                    g.t = provider->testing->create(UINT64_MAX, &gb_opts, err, sizeof(err));
+                    if (!g.t) { fail(err); }
+                    if (provider->api->declare(g.t, &gb_layout.c, err, sizeof(err))) { fail(err); }
+                    if (provider->elastic->reserve(g.t, err, sizeof(err))) { fail(err); }
+                    if (provider->elastic->phase_complete(g.t, 1, err, sizeof(err))) { fail(err); }
+                    if (provider->api->begin(g.t, 1, 0, 0, err, sizeof(err))) { fail(err); }
+                    for (int e = 0; e < 4; ++e) {
+                        ssd_vram_request pr = make_request(0, e, 1.0f, gb_up_bytes, gb_gate_bytes, gb_down_bytes);
+                        int copied = 0;
+                        if (provider->elastic->preload(g.t, &pr, gb_up_w.data(), gb_up_w.data(), gb_down_w.data(),
+                                &copied, err, sizeof(err)) || !copied) {
+                            fail("18e-defer-A: preload failed");
+                        }
+                    }
+                    if (provider->elastic->reserve_pass(g.t, gb_tokens, err, sizeof(err))) { fail(err); }
+                    if (provider->elastic->reserve_accumulate(g.t, gb_tokens, err, sizeof(err))) { fail(err); }
+                    int banks = 0;
+                    size_t bank1_b = 0;
+                    if (!get_prefill_state(g.t, &banks, nullptr, nullptr, nullptr, nullptr, &bank1_b) ||
+                            banks != 1 || bank1_b != 0) {
+                        std::fprintf(stderr, "18e-defer-A: expected banks=1 bank1=0 while armed, got banks=%d bank1=%zu\n",
+                            banks, bank1_b);
+                        fail("18e-defer-A: armed reserve_pass allocated Bank 1 eagerly");
+                    }
+                    const uint64_t bytes_init = provider->policy->device_bytes(g.t);
+                    int empty_init = 0;
+                    if (provider->elastic->preload_slots(g.t, &empty_init, err, sizeof(err))) { fail(err); }
+                    (void) fill_down_to(g, gb_floor + (128ull << 20));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                    free_18e_defer = fill_down_to(g, gb_floor + (128ull << 20));
+                    if (free_18e_defer < gb_floor + (112ull << 20) || free_18e_defer > gb_floor + (144ull << 20)) {
+                        std::fprintf(stderr, "18e-defer-A: filler missed pre-graph window (free=%.0f MiB)\n",
+                            free_18e_defer / 1048576.0);
+                        fail("18e-defer-A: failed to reach deferred Bank 1 headroom window");
+                    }
+                    ggml_backend_buffer_t graph_buf = ggml_backend_buft_alloc_buffer(dev_buft, 96ull << 20);
+                    struct buf_guard { ggml_backend_buffer_t b; ~buf_guard() { if (b) { ggml_backend_buffer_free(b); } } } gbuf{ graph_buf };
+                    if (!graph_buf) { fail("18e-defer-A: armed 96 MiB graph allocation failed"); }
+                    if (provider->elastic->phase_complete(g.t, 0, err, sizeof(err))) { fail(err); }
+                    const uint64_t bytes_after = provider->policy->device_bytes(g.t);
+                    int empty_after = 0;
+                    if (provider->elastic->preload_slots(g.t, &empty_after, err, sizeof(err))) { fail(err); }
+                    if (!get_prefill_state(g.t, &banks, nullptr, nullptr, nullptr, nullptr, &bank1_b) ||
+                            banks != 1 || bank1_b != 0 || bytes_after != bytes_init || empty_after != empty_init) {
+                        std::fprintf(stderr,
+                            "18e-defer-A: post-settlement state mismatch banks=%d bank1=%zu bytes %llu->%llu empty %d->%d (free_before=%.0f MiB)\n",
+                            banks, bank1_b, (unsigned long long) bytes_init, (unsigned long long) bytes_after,
+                            empty_init, empty_after, free_18e_defer / 1048576.0);
+                        fail("18e-defer-A: deferred Bank 1 did not stay skipped cleanly without block eviction");
+                    }
+                    uint64_t a_def = 0, s_def = 0;
+                    run_gb_pass(g.t, 4, act_gb_swiglu, banks, &a_def, &s_def);
+                    if (banks != 1 || a_def != 0 || s_def == 0) {
+                        std::fprintf(stderr, "18e-defer-A: expected 1-bank blocking SWIGLU pass (banks=%d async=%llu sync=%llu)\n",
+                            banks, (unsigned long long) a_def, (unsigned long long) s_def);
+                        fail("18e-defer-A: 1-bank prefill pass did not execute synchronously with exact output");
+                    }
+                }
+                wait_for_heap_recovery(baseline_defer);
+
+                //   Subcase B: Headroom remains ample after phase_complete(false): deferred Bank 1 is
+                //              acquired post-settlement (banks=2) and runs 2-bank async SWIGLU cleanly.
+                const size_t baseline_defer_b = query_heap_free();
+                {
+                    filler_and_tier_guard g{ provider, nullptr, {} };
+                    uint64_t bytes_init = 0;
+                    int empty_init = 0;
+                    size_t bank1_b = 0;
+                    setup_gb_tier(g, gb_experts, /*disarm_phase=*/true, bytes_init, empty_init, &bank1_b, "18e-defer-B");
+                    int banks = 0;
+                    uint64_t a_def = 0, s_def = 0;
+                    run_gb_pass(g.t, 4, act_gb_swiglu, banks, &a_def, &s_def);
+                    if (banks != 2 || bank1_b == 0 || a_def == 0 || s_def != 0) {
+                        std::fprintf(stderr, "18e-defer-B: expected 2-bank async pass (banks=%d bank1=%zu async=%llu sync=%llu)\n",
+                            banks, bank1_b, (unsigned long long) a_def, (unsigned long long) s_def);
+                        fail("18e-defer-B: deferred post-settlement Bank 1 did not execute 2-bank async pass");
+                    }
+                }
+                wait_for_heap_recovery(baseline_defer_b);
+
                 const size_t baseline_0 = query_heap_free();
 
                 // 18e-0: Armed mandatory graph allocation BEFORE phase_complete(false).
@@ -4141,8 +4252,8 @@ int main() {
                     }
                 }
                 wait_for_heap_recovery(baseline_2);
-                std::printf("  PASS dual_bank_growth_preserves_headroom (18e-0 free=%.0f MiB, 18e-1 free=%.0f MiB, 18e-2 free=%.0f MiB, slots=%d)\n",
-                    free_18e0 / 1048576.0, free_18e1 / 1048576.0, free_18e2 / 1048576.0, gb_experts);
+                std::printf("  PASS dual_bank_growth_preserves_headroom (18e-defer free=%.0f MiB, 18e-0 free=%.0f MiB, 18e-1 free=%.0f MiB, 18e-2 free=%.0f MiB, slots=%d)\n",
+                    free_18e_defer / 1048576.0, free_18e0 / 1048576.0, free_18e1 / 1048576.0, free_18e2 / 1048576.0, gb_experts);
             }
 
             // 18f: Deterministic over-budget Bank 1 release through real ggml_vk_admit_device_local_alloc

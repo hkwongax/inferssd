@@ -263,6 +263,7 @@ struct vk_tier {
     bool gpu_prefill_gather_ok = false;
     bool gpu_prefill_post_ok = false;
     bool prefill_dual_bank_ready = false;
+    bool prefill_dual_bank_deferred = false;
     ggml_backend_buffer_t prefill_in_buf[prefill_workspace_banks] = {};
     ggml_backend_buffer_t prefill_x_buf = nullptr;
     ggml_backend_buffer_t prefill_acc_buf = nullptr;
@@ -1118,6 +1119,13 @@ struct vk_tier {
     // Requires lifecycle_mutex.
     bool quiescent() { return !busy() && deferred_settled(); }
 
+    // Requires lifecycle_mutex. Checks only that the prefill worker is idle (unlike quiescent(),
+    // allows table->lease_generation != 0 during launch_prefill after prepare_prefill).
+    bool prefill_worker_idle_locked() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return done && !prefill_queued && !prefill_launched;
+    }
+
     void drain() {
         std::unique_lock<std::mutex> lock(mutex);
         cv.wait(lock, [&] { return done && !decode_queued && !prefill_queued && upload_jobs.empty(); });
@@ -1561,6 +1569,9 @@ struct vk_tier {
         }
         decode_growth_done = false;
         reclaimer_armed = true;
+        if (!has_prefill_dual_bank() && prefill_reserved_rows > 0) {
+            prefill_dual_bank_deferred = true;
+        }
         const uint64_t safety = uint64_t(elastic_safety_blocks) * uint64_t(block_slots) * uint64_t(stride) +
                                 (uint64_t(elastic_safety_mib) << 20);
         GGML_LOG_INFO("[ssd_vram_elastic] event=prefill_armed generation=%llu policy=%s free_before=%zu "
@@ -1949,7 +1960,7 @@ struct vk_tier {
     size_t free_prefill_dual_bank(bool sync_backend = true) {
         const size_t freed = prefill_dual_bank_bytes();
         if (sync_backend && backend && (prefill_bank_event[0] || prefill_bank_event[1])) {
-            ggml_backend_synchronize(backend);
+            vk_backend_synchronize_blocking(backend);
         }
         for (size_t b = 0; b < prefill_workspace_banks; ++b) {
             if (prefill_bank_event[b]) {
@@ -1989,8 +2000,103 @@ struct vk_tier {
         }
     }
 
+    // Best-effort Bank 1 workspace + per-bank timeline events for 2-bank batch pipelining.
+    // Requires lifecycle_mutex. Allocates with the OOM reclaimer suppressed on this thread and
+    // only when raw primary VRAM headroom stays at or above prefill_dual_bank_floor_bytes().
+    bool try_allocate_prefill_dual_bank_locked(int ntokens, bool log_outcome = false) {
+        if (has_prefill_dual_bank()) {
+            return prefill_dual_bank_ready;
+        }
+        const int target_rows = ntokens > 0 ? ntokens : prefill_wanted_rows;
+        if (!backend_ready || !backend || !dev || !dev_buft || !prefill_worker_idle_locked() ||
+                !prefill_acc_buf || target_rows <= 0 || target_rows > prefill_acc_rows ||
+                !prefill_work_buf[0] || !prefill_out_buf[0] ||
+                !prefill_idx_buf[0] || !prefill_w_buf[0] ||
+                prefill_work_bytes[0] == 0 || prefill_out_bytes[0] == 0 ||
+                prefill_idx_bytes[0] == 0 || prefill_w_bytes[0] == 0 ||
+                !vk_backend_supports_async(backend)) {
+            return false;
+        }
+        vk_oom_reclaimer_suppress suppress;
+        const size_t work_need = prefill_work_bytes[0];
+        const size_t out_need  = prefill_out_bytes[0];
+        const size_t idx_need  = prefill_idx_bytes[0];
+        const size_t w_need    = prefill_w_bytes[0];
+        const size_t in_need   = (prefill_in_buf[0] && prefill_in_bytes[0] > 0) ? prefill_in_bytes[0] : 0;
+        size_t bank1_need = add_sat(add_sat(work_need, out_need), add_sat(idx_need, w_need));
+        if (in_need > 0) {
+            bank1_need = add_sat(bank1_need, in_need);
+        }
+        const size_t floor = prefill_dual_bank_floor_bytes();
+        const size_t required_free = add_sat(bank1_need, floor);
+        size_t free_vram = 0, total_vram = 0;
+        mem_info(&free_vram, &total_vram);
+        if (free_vram < required_free) {
+            if (log_outcome) {
+                GGML_LOG_INFO("[ssd_vram_prefill_engine] event=dual_bank_skipped workspace_banks=1 "
+                    "free_vram=%zu required_free=%zu bank1_need=%zu floor=%zu\n",
+                    free_vram, required_free, bank1_need, floor);
+            }
+            return false;
+        }
+        auto on_primary = [&](ggml_backend_buffer_t buf) -> bool {
+            return !buf || buffer_on_primary_heap(buf);
+        };
+        prefill_work_buf[1] = ggml_backend_buft_alloc_buffer(dev_buft, work_need);
+        if (prefill_work_buf[1]) { prefill_work_bytes[1] = work_need; }
+        prefill_out_buf[1] = ggml_backend_buft_alloc_buffer(dev_buft, out_need);
+        if (prefill_out_buf[1]) { prefill_out_bytes[1] = out_need; }
+        prefill_idx_buf[1] = ggml_backend_buft_alloc_buffer(dev_buft, idx_need);
+        if (prefill_idx_buf[1]) { prefill_idx_bytes[1] = idx_need; }
+        prefill_w_buf[1] = ggml_backend_buft_alloc_buffer(dev_buft, w_need);
+        if (prefill_w_buf[1]) { prefill_w_bytes[1] = w_need; }
+        if (in_need > 0) {
+            prefill_in_buf[1] = ggml_backend_buft_alloc_buffer(dev_buft, in_need);
+            if (prefill_in_buf[1]) { prefill_in_bytes[1] = in_need; }
+        }
+        const bool in1_ok = in_need == 0 || prefill_in_buf[1] != nullptr;
+        const bool primary_ok = on_primary(prefill_work_buf[1]) &&
+                                on_primary(prefill_out_buf[1]) &&
+                                on_primary(prefill_idx_buf[1]) &&
+                                on_primary(prefill_w_buf[1]) &&
+                                on_primary(prefill_in_buf[1]);
+        size_t free_after = 0, total_after = 0;
+        mem_info(&free_after, &total_after);
+        const bool headroom_ok = free_after >= floor;
+        if (primary_ok && headroom_ok && prefill_work_buf[1] && prefill_out_buf[1] &&
+                prefill_idx_buf[1] && prefill_w_buf[1] && in1_ok) {
+            try {
+                prefill_bank_event[0] = ggml_backend_event_new(dev);
+                prefill_bank_event[1] = ggml_backend_event_new(dev);
+            } catch (const std::exception &) {
+                (void) free_prefill_dual_bank(/*sync_backend=*/false);
+                return false;
+            }
+        }
+        if (prefill_bank_event[0] && prefill_bank_event[1]) {
+            prefill_dual_bank_ready = true;
+            if (log_outcome) {
+                GGML_LOG_INFO("[ssd_vram_prefill_engine] event=dual_bank_acquired workspace_banks=2 "
+                    "dual_bank_bytes=%zu free_after=%zu floor=%zu\n",
+                    prefill_dual_bank_bytes(), free_after, floor);
+            }
+            return true;
+        }
+        (void) free_prefill_dual_bank(/*sync_backend=*/false);
+        if (log_outcome) {
+            GGML_LOG_INFO("[ssd_vram_prefill_engine] event=dual_bank_skipped workspace_banks=1 "
+                "free_after=%zu primary_ok=%d headroom_ok=%d bank1_need=%zu floor=%zu\n",
+                free_after, int(primary_ok), int(headroom_ok), bank1_need, floor);
+        }
+        return false;
+    }
+
     void free_prefill_buffers() {
-        (void) free_prefill_dual_bank(/*sync_backend=*/true);
+        {
+            std::lock_guard<std::mutex> lock(lifecycle_mutex);
+            prefill_dual_bank_deferred = false;
+            (void) free_prefill_dual_bank(/*sync_backend=*/true);
+        }
         if (prefill_in_buf[0])     { ggml_backend_buffer_free(prefill_in_buf[0]);    prefill_in_buf[0] = nullptr;     prefill_in_bytes[0] = 0; }
         if (prefill_idx_buf[0])    { ggml_backend_buffer_free(prefill_idx_buf[0]);   prefill_idx_buf[0] = nullptr;    prefill_idx_bytes[0] = 0; }
         if (prefill_w_buf[0])      { ggml_backend_buffer_free(prefill_w_buf[0]);     prefill_w_buf[0] = nullptr;      prefill_w_bytes[0] = 0; }
@@ -2025,7 +2131,7 @@ struct vk_tier {
         reclaim_to_effective_floor(floor, reason);
     }
 
-    void reserve_prefill_buffers(int ntokens) {
+    void reserve_prefill_buffers(int ntokens, bool from_reserve_pass = false) {
         if (!backend_ready || formats.empty() || !stride) { return; }
         const int rows = std::clamp(ntokens, 1, prefill_max_chunk_rows);
         const int x_rows = std::clamp(ntokens, 1, prefill_x_max_rows);
@@ -2036,6 +2142,12 @@ struct vk_tier {
         const bool in_ok = prefill_in_buf[0] != nullptr || (!need_cpu_in && prefill_x_buf != nullptr && ntokens <= prefill_x_rows);
         if (prefill_reserved_rows >= rows && x_ok && acc_ok && in_ok &&
                 prefill_work_buf[0] && prefill_out_buf[0] && prefill_transient_buf) {
+            if (elastic_active && from_reserve_pass) {
+                std::lock_guard<std::mutex> lock(lifecycle_mutex);
+                if (!has_prefill_dual_bank()) {
+                    prefill_dual_bank_deferred = true;
+                }
+            }
             return;
         }
         drain();
@@ -2102,220 +2214,185 @@ struct vk_tier {
             : total_need + scratch_need;
         make_room_for_bytes(total_need_with_scratch, "prefill_engine");
 
-        // Arm reclaimer around prefill buffer allocation so elastic blocks yield if needed.
+        // Arm reclaimer around mandatory Bank 0 + transient prefill buffer allocation so elastic
+        // blocks yield if needed, then restore reclaimer_armed before deciding Bank 1.
         bool prev_armed = false;
-        if (elastic_active) {
-            std::lock_guard<std::mutex> lock(lifecycle_mutex);
-            prev_armed = reclaimer_armed;
-            reclaimer_armed = true;
-        }
-        struct arm_guard {
-            vk_tier * self; bool prev;
-            ~arm_guard() {
-                if (self->elastic_active) {
-                    std::lock_guard<std::mutex> lock(self->lifecycle_mutex);
-                    self->reclaimer_armed = prev;
+        {
+            if (elastic_active) {
+                std::lock_guard<std::mutex> lock(lifecycle_mutex);
+                prev_armed = reclaimer_armed;
+                reclaimer_armed = true;
+            }
+            struct arm_guard {
+                vk_tier * self; bool prev;
+                ~arm_guard() {
+                    if (self->elastic_active) {
+                        std::lock_guard<std::mutex> lock(self->lifecycle_mutex);
+                        self->reclaimer_armed = prev;
+                    }
+                }
+            } guard{ this, prev_armed };
+
+            auto get_fail = reg
+                ? reinterpret_cast<ggml_backend_buft_get_last_alloc_failure_fn>(
+                      ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME))
+                : nullptr;
+            auto get_res_fail = reg
+                ? reinterpret_cast<ggml_backend_get_last_reserve_failure_fn>(
+                      ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_GET_LAST_RESERVE_FAILURE_PROC_NAME))
+                : nullptr;
+            using buf_on_primary_fn_t = bool (*)(ggml_backend_buffer_t);
+            using scratch_on_primary_fn_t = bool (*)(ggml_backend_t);
+            auto get_buf_on_primary = reg
+                ? reinterpret_cast<buf_on_primary_fn_t>(
+                      ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_buffer_on_primary_heap"))
+                : nullptr;
+            auto get_scratch_on_primary = reg
+                ? reinterpret_cast<scratch_on_primary_fn_t>(
+                      ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_scratch_on_primary_heap"))
+                : nullptr;
+
+            const ssd::gpu::vk_prefill_mandatory_spec spec = {
+                gpu_prefill_gather_ok, ntokens, x_rows,
+                work_need, out_need, x_need, idx_need, in_need, buft_max_size,
+                scratch_need, scratch_possible, scratch_exact,
+            };
+            ssd::gpu::vk_prefill_mandatory_allocs<ggml_backend_buffer_t> mandatory = {};
+            bool failed_input = false;
+            bool failed_scratch = false;
+            const bool ok_mandatory = ssd::gpu::vk_reserve_prefill_mandatory_buffers(
+                spec,
+                [&](size_t bytes) -> ggml_backend_buffer_t {
+                    return ggml_backend_buft_alloc_buffer(dev_buft, bytes);
+                },
+                [](ggml_backend_buffer_t buf) {
+                    ggml_backend_buffer_free(buf);
+                },
+                [&](ggml_backend_alloc_failure_info * info) -> bool {
+                    return get_fail != nullptr && get_fail(dev_buft, info);
+                },
+                [&]() -> bool {
+                    return !scratch_bundle.graph || reserve_backend_graph(scratch_bundle.graph);
+                },
+                [&]() {
+                    release_backend_scratch();
+                },
+                [&](ggml_backend_alloc_failure_info * info) -> bool {
+                    return get_res_fail != nullptr && get_res_fail(backend, info);
+                },
+                [&](ggml_backend_buffer_t buf) -> bool {
+                    return !get_buf_on_primary || get_buf_on_primary(buf);
+                },
+                [&]() -> bool {
+                    return !get_scratch_on_primary || get_scratch_on_primary(backend);
+                },
+                mandatory,
+                last_pass_fail,
+                &failed_input,
+                &failed_scratch);
+            if (!ok_mandatory) {
+                free_prefill_buffers();
+                if (failed_scratch) {
+                    throw std::runtime_error("Vulkan VRAM tier cannot reserve prefill graph scratch");
+                }
+                throw std::runtime_error(failed_input
+                    ? "Vulkan VRAM tier cannot allocate prefill input buffer"
+                    : "Vulkan VRAM tier cannot allocate prefill working buffers");
+            }
+
+            prefill_work_buf[0]      = mandatory.work;
+            prefill_work_bytes[0]    = work_need;
+            prefill_out_buf[0]       = mandatory.out;
+            prefill_out_bytes[0]     = out_need;
+            prefill_reserved_rows    = rows;
+            if (mandatory.x) {
+                prefill_x_buf   = mandatory.x;
+                prefill_x_bytes = x_need;
+                prefill_x_rows  = x_rows;
+            }
+            if (mandatory.idx) {
+                prefill_idx_buf[0]   = mandatory.idx;
+                prefill_idx_bytes[0] = idx_need;
+            }
+            if (mandatory.in) {
+                prefill_in_buf[0]   = mandatory.in;
+                prefill_in_bytes[0] = in_need;
+            }
+
+            // Best-effort metadata, optional sub-chunk GPU gather, and FP32 accumulator are allocated
+            // strictly AFTER the mandatory input path so they can never crowd out prefill_in_buf[0].
+            if (!prefill_idx_buf[0]) {
+                prefill_idx_buf[0] = ggml_backend_buft_alloc_buffer(dev_buft, idx_need);
+                if (prefill_idx_buf[0]) { prefill_idx_bytes[0] = idx_need; }
+            }
+            if (!prefill_x_buf && gpu_prefill_gather_ok && prefill_idx_buf[0] && x_need <= buft_max_size) {
+                prefill_x_buf = ggml_backend_buft_alloc_buffer(dev_buft, x_need);
+                if (prefill_x_buf) {
+                    prefill_x_bytes = x_need;
+                    prefill_x_rows = x_rows;
                 }
             }
-        } guard{ this, prev_armed };
-
-        auto get_fail = reg
-            ? reinterpret_cast<ggml_backend_buft_get_last_alloc_failure_fn>(
-                  ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME))
-            : nullptr;
-        auto get_res_fail = reg
-            ? reinterpret_cast<ggml_backend_get_last_reserve_failure_fn>(
-                  ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_GET_LAST_RESERVE_FAILURE_PROC_NAME))
-            : nullptr;
-        using buf_on_primary_fn_t = bool (*)(ggml_backend_buffer_t);
-        using scratch_on_primary_fn_t = bool (*)(ggml_backend_t);
-        auto get_buf_on_primary = reg
-            ? reinterpret_cast<buf_on_primary_fn_t>(
-                  ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_buffer_on_primary_heap"))
-            : nullptr;
-        auto get_scratch_on_primary = reg
-            ? reinterpret_cast<scratch_on_primary_fn_t>(
-                  ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_scratch_on_primary_heap"))
-            : nullptr;
-
-        const ssd::gpu::vk_prefill_mandatory_spec spec = {
-            gpu_prefill_gather_ok, ntokens, x_rows,
-            work_need, out_need, x_need, idx_need, in_need, buft_max_size,
-            scratch_need, scratch_possible, scratch_exact,
-        };
-        ssd::gpu::vk_prefill_mandatory_allocs<ggml_backend_buffer_t> mandatory = {};
-        bool failed_input = false;
-        bool failed_scratch = false;
-        const bool ok_mandatory = ssd::gpu::vk_reserve_prefill_mandatory_buffers(
-            spec,
-            [&](size_t bytes) -> ggml_backend_buffer_t {
-                return ggml_backend_buft_alloc_buffer(dev_buft, bytes);
-            },
-            [](ggml_backend_buffer_t buf) {
-                ggml_backend_buffer_free(buf);
-            },
-            [&](ggml_backend_alloc_failure_info * info) -> bool {
-                return get_fail != nullptr && get_fail(dev_buft, info);
-            },
-            [&]() -> bool {
-                return !scratch_bundle.graph || reserve_backend_graph(scratch_bundle.graph);
-            },
-            [&]() {
-                release_backend_scratch();
-            },
-            [&](ggml_backend_alloc_failure_info * info) -> bool {
-                return get_res_fail != nullptr && get_res_fail(backend, info);
-            },
-            [&](ggml_backend_buffer_t buf) -> bool {
-                return !get_buf_on_primary || get_buf_on_primary(buf);
-            },
-            [&]() -> bool {
-                return !get_scratch_on_primary || get_scratch_on_primary(backend);
-            },
-            mandatory,
-            last_pass_fail,
-            &failed_input,
-            &failed_scratch);
-        if (!ok_mandatory) {
-            free_prefill_buffers();
-            if (failed_scratch) {
-                throw std::runtime_error("Vulkan VRAM tier cannot reserve prefill graph scratch");
+            prefill_w_buf[0] = ggml_backend_buft_alloc_buffer(dev_buft, w_need);
+            if (prefill_w_buf[0]) { prefill_w_bytes[0] = w_need; }
+            prefill_norm_buf = ggml_backend_buft_alloc_buffer(dev_buft, norm_need);
+            if (prefill_norm_buf) { prefill_norm_bytes = norm_need; }
+            if (prefill_idx_buf[0] && prefill_w_buf[0] && acc_need <= buft_max_size) {
+                prefill_acc_buf = ggml_backend_buft_alloc_buffer(dev_buft, acc_need);
+                if (prefill_acc_buf) {
+                    prefill_acc_bytes = acc_need;
+                    prefill_acc_rows = acc_rows;
+                }
             }
-            throw std::runtime_error(failed_input
-                ? "Vulkan VRAM tier cannot allocate prefill input buffer"
-                : "Vulkan VRAM tier cannot allocate prefill working buffers");
-        }
 
-        prefill_work_buf[0]      = mandatory.work;
-        prefill_work_bytes[0]    = work_need;
-        prefill_out_buf[0]       = mandatory.out;
-        prefill_out_bytes[0]     = out_need;
-        prefill_reserved_rows    = rows;
-        if (mandatory.x) {
-            prefill_x_buf   = mandatory.x;
-            prefill_x_bytes = x_need;
-            prefill_x_rows  = x_rows;
-        }
-        if (mandatory.idx) {
-            prefill_idx_buf[0]   = mandatory.idx;
-            prefill_idx_bytes[0] = idx_need;
-        }
-        if (mandatory.in) {
-            prefill_in_buf[0]   = mandatory.in;
-            prefill_in_bytes[0] = in_need;
-        }
-
-        // Best-effort metadata, optional sub-chunk GPU gather, and FP32 accumulator are allocated
-        // strictly AFTER the mandatory input path so they can never crowd out prefill_in_buf[0].
-        if (!prefill_idx_buf[0]) {
-            prefill_idx_buf[0] = ggml_backend_buft_alloc_buffer(dev_buft, idx_need);
-            if (prefill_idx_buf[0]) { prefill_idx_bytes[0] = idx_need; }
-        }
-        if (!prefill_x_buf && gpu_prefill_gather_ok && prefill_idx_buf[0] && x_need <= buft_max_size) {
-            prefill_x_buf = ggml_backend_buft_alloc_buffer(dev_buft, x_need);
-            if (prefill_x_buf) {
-                prefill_x_bytes = x_need;
-                prefill_x_rows = x_rows;
-            }
-        }
-        prefill_w_buf[0] = ggml_backend_buft_alloc_buffer(dev_buft, w_need);
-        if (prefill_w_buf[0]) { prefill_w_bytes[0] = w_need; }
-        prefill_norm_buf = ggml_backend_buft_alloc_buffer(dev_buft, norm_need);
-        if (prefill_norm_buf) { prefill_norm_bytes = norm_need; }
-        if (prefill_idx_buf[0] && prefill_w_buf[0] && acc_need <= buft_max_size) {
-            prefill_acc_buf = ggml_backend_buft_alloc_buffer(dev_buft, acc_need);
-            if (prefill_acc_buf) {
-                prefill_acc_bytes = acc_need;
-                prefill_acc_rows = acc_rows;
-            }
-        }
-
-        // Single shared pinned Vulkan host buffer on device 0 for layer X H2D (layer start) and
-        // accumulator D2H (layer end); their lifetimes never overlap.
-        const size_t pin_need = std::max(prefill_x_bytes, prefill_acc_bytes);
-        if (device == 0 && pin_need > 0) {
-            if (ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev)) {
-                const size_t host_max = ggml_backend_buft_get_max_size(host_buft);
-                if (pin_need <= host_max) {
-                    if (ggml_backend_buffer_t pin = ggml_backend_buft_alloc_buffer(host_buft, pin_need)) {
-                        if (ggml_backend_buffer_get_base(pin)) {
-                            prefill_pinned_buf = pin;
-                            prefill_pinned_bytes = pin_need;
-                        } else {
-                            ggml_backend_buffer_free(pin);
+            // Single shared pinned Vulkan host buffer on device 0 for layer X H2D (layer start) and
+            // accumulator D2H (layer end); their lifetimes never overlap.
+            const size_t pin_need = std::max(prefill_x_bytes, prefill_acc_bytes);
+            if (device == 0 && pin_need > 0) {
+                if (ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev)) {
+                    const size_t host_max = ggml_backend_buft_get_max_size(host_buft);
+                    if (pin_need <= host_max) {
+                        if (ggml_backend_buffer_t pin = ggml_backend_buft_alloc_buffer(host_buft, pin_need)) {
+                            if (ggml_backend_buffer_get_base(pin)) {
+                                prefill_pinned_buf = pin;
+                                prefill_pinned_bytes = pin_need;
+                            } else {
+                                ggml_backend_buffer_free(pin);
+                            }
                         }
                     }
                 }
             }
-        }
 
-        // Allocate double-buffered transient staging (2 banks x 4 slots = 8, fallback 2x2 or 2x1).
-        for (size_t per_bank : { size_t(4), size_t(2), size_t(1) }) {
-            const size_t try_slots = 2 * per_bank;
-            if (try_slots > max_tslots) { continue; }
-            prefill_transient_buf = ggml_backend_buft_alloc_buffer(dev_buft, try_slots * stride);
-            if (prefill_transient_buf) {
-                prefill_transient_banks = 2;
-                prefill_transient_bank_slots = per_bank;
-                prefill_transient_slots = try_slots;
-                prefill_transient_bytes = try_slots * stride;
-                break;
+            // Allocate double-buffered transient staging (2 banks x 4 slots = 8, fallback 2x2 or 2x1).
+            for (size_t per_bank : { size_t(4), size_t(2), size_t(1) }) {
+                const size_t try_slots = 2 * per_bank;
+                if (try_slots > max_tslots) { continue; }
+                prefill_transient_buf = ggml_backend_buft_alloc_buffer(dev_buft, try_slots * stride);
+                if (prefill_transient_buf) {
+                    prefill_transient_banks = 2;
+                    prefill_transient_bank_slots = per_bank;
+                    prefill_transient_slots = try_slots;
+                    prefill_transient_bytes = try_slots * stride;
+                    break;
+                }
             }
         }
 
-        // Best-effort Bank 1 workspace + per-bank timeline events for 2-bank batch pipelining.
-        // Allocated strictly after mandatory buffers, prefill_acc_buf, and transient staging,
-        // with the OOM reclaimer suppressed on this thread and only when ntokens fits GPU
-        // accumulation and primary VRAM headroom stays at or above prefill_dual_bank_floor_bytes().
-        if (prefill_acc_buf && ntokens <= prefill_acc_rows && vk_backend_supports_async(backend)) {
-            vk_oom_reclaimer_suppress suppress;
-            size_t bank1_need = add_sat(add_sat(work_need, out_need), add_sat(idx_need, w_need));
-            if (prefill_in_buf[0]) {
-                bank1_need = add_sat(bank1_need, in_need);
-            }
-            const size_t floor = prefill_dual_bank_floor_bytes();
-            const size_t required_free = add_sat(bank1_need, floor);
-            size_t free_vram = 0, total_vram = 0;
-            mem_info(&free_vram, &total_vram);
-            if (free_vram >= required_free) {
-                auto on_primary = [&](ggml_backend_buffer_t buf) -> bool {
-                    return !buf || buffer_on_primary_heap(buf);
-                };
-                prefill_work_buf[1] = ggml_backend_buft_alloc_buffer(dev_buft, work_need);
-                if (prefill_work_buf[1]) { prefill_work_bytes[1] = work_need; }
-                prefill_out_buf[1] = ggml_backend_buft_alloc_buffer(dev_buft, out_need);
-                if (prefill_out_buf[1]) { prefill_out_bytes[1] = out_need; }
-                prefill_idx_buf[1] = ggml_backend_buft_alloc_buffer(dev_buft, idx_need);
-                if (prefill_idx_buf[1]) { prefill_idx_bytes[1] = idx_need; }
-                prefill_w_buf[1] = ggml_backend_buft_alloc_buffer(dev_buft, w_need);
-                if (prefill_w_buf[1]) { prefill_w_bytes[1] = w_need; }
-                if (prefill_in_buf[0]) {
-                    prefill_in_buf[1] = ggml_backend_buft_alloc_buffer(dev_buft, in_need);
-                    if (prefill_in_buf[1]) { prefill_in_bytes[1] = in_need; }
-                }
-                const bool in1_ok = !prefill_in_buf[0] || prefill_in_buf[1] != nullptr;
-                const bool primary_ok = on_primary(prefill_work_buf[1]) &&
-                                        on_primary(prefill_out_buf[1]) &&
-                                        on_primary(prefill_idx_buf[1]) &&
-                                        on_primary(prefill_w_buf[1]) &&
-                                        on_primary(prefill_in_buf[1]);
-                size_t free_after = 0, total_after = 0;
-                mem_info(&free_after, &total_after);
-                const bool headroom_ok = free_after >= floor;
-                if (primary_ok && headroom_ok && prefill_work_buf[1] && prefill_out_buf[1] &&
-                        prefill_idx_buf[1] && prefill_w_buf[1] && in1_ok) {
-                    prefill_bank_event[0] = ggml_backend_event_new(dev);
-                    prefill_bank_event[1] = ggml_backend_event_new(dev);
-                }
-                if (prefill_bank_event[0] && prefill_bank_event[1]) {
-                    prefill_dual_bank_ready = true;
-                } else {
-                    (void) free_prefill_dual_bank(/*sync_backend=*/false);
-                }
+        // In elastic prefill reservation (either armed before graph allocation or a growing-ubatch
+        // reserve_pass within an open prefill), defer optional Bank 1 until phase_complete(false)
+        // so graph allocation does not speculatively allocate and immediately reclaim Bank 1.
+        const bool defer_dual_bank = elastic_active && (prev_armed || from_reserve_pass);
+        {
+            std::lock_guard<std::mutex> lock(lifecycle_mutex);
+            if (defer_dual_bank) {
+                prefill_dual_bank_deferred = true;
+            } else {
+                prefill_dual_bank_deferred = false;
+                (void) try_allocate_prefill_dual_bank_locked(ntokens);
             }
         }
         GGML_LOG_INFO("[ssd_vram_prefill_engine] backend=vulkan reserved_rows=%d x_rows=%d acc_rows=%d work_bytes=%zu "
-            "workspace_banks=%d transient_banks=%zu transient_slots=%zu transient_bytes=%zu gpu_gather=%d gpu_acc=%d gpu_post=%d "
+            "workspace_banks=%d dual_bank_deferred=%d transient_banks=%zu transient_slots=%zu transient_bytes=%zu gpu_gather=%d gpu_acc=%d gpu_post=%d "
             "pinned_io=%d\n",
             prefill_reserved_rows, prefill_x_rows, prefill_acc_rows,
             prefill_in_bytes[0] + prefill_work_bytes[0] + prefill_out_bytes[0] +
@@ -2324,6 +2401,7 @@ struct vk_tier {
                 prefill_idx_bytes[0] + prefill_w_bytes[0] +
                 prefill_idx_bytes[1] + prefill_w_bytes[1] + prefill_norm_bytes,
             prefill_dual_bank_ready ? 2 : 1,
+            int(defer_dual_bank),
             prefill_transient_banks, prefill_transient_slots, prefill_transient_bytes,
             int(prefill_x_buf != nullptr), int(prefill_acc_buf != nullptr), int(prefill_w_buf[0] != nullptr),
             int(prefill_pinned_buf != nullptr));
@@ -2937,17 +3015,7 @@ struct vk_tier {
             write_buffer(decode_bias_buf, 0, decode_host_bias.data(), bias_cursor);
         }
 
-        if (!reserve_backend_graph(graph)) {
-            throw std::runtime_error("Vulkan VRAM tier decode graph execution failed");
-        }
-        struct decode_sync_guard {
-            ggml_backend_t b;
-            bool armed;
-            ~decode_sync_guard() {
-                if (armed && b) { ggml_backend_synchronize(b); }
-            }
-        } sync_guard{ backend, true };
-        if (vk_graph_record_async(backend, graph) != GGML_STATUS_SUCCESS) {
+        if (!reserve_backend_graph(graph) || ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Vulkan VRAM tier decode graph execution failed");
         }
 
@@ -2962,7 +3030,6 @@ struct vk_tier {
             ggml_backend_tensor_get_async(backend, &out_blob, host_out, 0, out_cursor);
         }
         ggml_backend_synchronize(backend);
-        sync_guard.armed = false;
 
         const double us = micros(start);
         const double per_expert = us / double(total_routes);
@@ -3560,20 +3627,22 @@ struct vk_tier {
 
         const bool use_async = gpu_acc_ready && dual_bank_ref;
         if (gpu_acc_ready) {
-            const bool timer_begun = use_async && vk_batch_timer_begin(backend, uint32_t(bank));
-            if (vk_graph_record_async(backend, graph) != GGML_STATUS_SUCCESS) {
-                ggml_backend_synchronize(backend);
-                throw std::runtime_error("Vulkan VRAM tier prefill graph execution failed");
-            }
             std::vector<vk_prefill_scatter_item> scatter(count);
+            bool has_active_scatter = false;
             for (size_t i = 0; i < count; ++i) {
                 scatter[i] = { out_offsets[i], idx_offsets[i], w_offsets[i], uint32_t(row_counts[i]) };
+                if (scatter[i].nr > 0) { has_active_scatter = true; }
+            }
+            const bool timer_begun = use_async && vk_batch_timer_begin(backend, uint32_t(bank));
+            if (vk_graph_record_async(backend, graph, /*emit_trailing_barrier=*/!has_active_scatter) != GGML_STATUS_SUCCESS) {
+                vk_backend_synchronize_blocking(backend);
+                throw std::runtime_error("Vulkan VRAM tier prefill graph execution failed");
             }
             ggml_backend_buffer_t norm_b = prefill_post_norm.empty() ? nullptr : prefill_norm_buf;
             if (!vk_prefill_scatter_add_async(backend, prefill_out_buf[bank], prefill_idx_buf[bank], prefill_w_buf[bank],
                     norm_b, prefill_acc_buf, uint32_t(latent), prefill_post_norm_eps,
                     scatter.data(), count)) {
-                ggml_backend_synchronize(backend);
+                vk_backend_synchronize_blocking(backend);
                 throw std::runtime_error("Vulkan VRAM tier prefill GPU scatter-add failed");
             }
             if (use_async) {
@@ -3587,7 +3656,7 @@ struct vk_tier {
                 prefill_fill_us_total += fill_us;
                 return bank;
             }
-            ggml_backend_synchronize(backend);
+            vk_backend_synchronize_blocking(backend);
         } else {
             if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("Vulkan VRAM tier prefill graph execution failed");
@@ -3957,7 +4026,7 @@ struct vk_tier {
                 const bool had_pending = pending[0].active || pending[1].active;
                 self->drain_prefill_banks(pending, *fit_ptr);
                 if (!synced || had_pending) {
-                    ggml_backend_synchronize(self->backend);
+                    vk_backend_synchronize_blocking(self->backend);
                 }
             }
         } gpu_guard{ this, pending_banks, &fit };
@@ -4157,7 +4226,7 @@ struct vk_tier {
         // Drain all in-flight batches in FIFO order and finalize the compute context before timing D2H readback.
         drain_prefill_banks(pending_banks, fit);
         if (backend) {
-            ggml_backend_synchronize(backend);
+            vk_backend_synchronize_blocking(backend);
         }
         gpu_guard.synced = true;
 
@@ -4837,7 +4906,7 @@ struct vk_tier {
             if (!backend_ready) {
                 initialize_format(active_priority.front(), false);
             }
-            reserve_prefill_buffers(ntokens);
+            reserve_prefill_buffers(ntokens, /*from_reserve_pass=*/true);
         }
     }
 
@@ -4873,6 +4942,12 @@ struct vk_tier {
                             record_reclaim_telemetry(had_before, prev_budget, prev_usage, freed);
                         }
                         reclaim_to_effective_floor(floor, "prefill_headroom");
+                    }
+                    if (!decode && quiescent() && prefill_dual_bank_deferred) {
+                        prefill_dual_bank_deferred = false;
+                        if (!has_prefill_dual_bank()) {
+                            (void) try_allocate_prefill_dual_bank_locked(prefill_wanted_rows, /*log_outcome=*/true);
+                        }
                     }
                     size_t free_bytes = 0, total = 0;
                     mem_info(&free_bytes, &total);
@@ -5463,6 +5538,15 @@ struct vk_tier {
             std::lock_guard<std::mutex> lock(mutex);
             if (!done || prefill_launched) { throw std::runtime_error("Vulkan GPU prefill job already outstanding"); }
             failure.clear();
+        }
+        if (elastic_active) {
+            std::lock_guard<std::mutex> llock(lifecycle_mutex);
+            if (prefill_dual_bank_deferred) {
+                prefill_dual_bank_deferred = false;
+                if (!has_prefill_dual_bank()) {
+                    (void) try_allocate_prefill_dual_bank_locked(ntokens);
+                }
+            }
         }
         const size_t x_bytes = size_t(ntokens) * input_stride;
         if (prefill_pinned_buf && prefill_pinned_bytes >= x_bytes) {

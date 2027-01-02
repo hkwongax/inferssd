@@ -421,7 +421,7 @@ static ggml_backend_buffer_type_i ggml_backend_vk_buffer_type_growable_interface
 class vk_memory_logger;
 class vk_perf_logger;
 static void ggml_vk_destroy_buffer(vk_buffer& buf);
-static void ggml_vk_synchronize(ggml_backend_vk_context * ctx);
+static void ggml_vk_synchronize(ggml_backend_vk_context * ctx, bool blocking = false);
 
 static constexpr uint32_t mul_mat_vec_max_cols = 8;
 static constexpr uint32_t p021_max_gqa_ratio = 8;
@@ -2659,7 +2659,7 @@ static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context *
 }
 
 // Wait for ctx->fence to be signaled.
-static void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+static void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx, bool blocking = false) {
     for (size_t i = 0; i < ggml_backend_vk_context::VK_PACE_FENCES; ++i) {
         if (ctx->pace_fence_pending[i]) {
             VK_CHECK(ctx->device->device.waitForFences({ ctx->pace_fences[i] }, true, UINT64_MAX), "pace_fence");
@@ -2674,6 +2674,12 @@ static void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
         VK_CHECK(ctx->device->device.waitForFences({ ctx->almost_ready_fence }, true, UINT64_MAX), "almost_ready_fence");
         ctx->device->device.resetFences({ ctx->almost_ready_fence });
         ctx->almost_ready_fence_pending = false;
+    }
+
+    if (blocking) {
+        VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "ggml_vk_wait_for_fence");
+        ctx->device->device.resetFences({ ctx->fence });
+        return;
     }
 
     // Spin (w/pause) waiting for the graph to finish executing.
@@ -17511,7 +17517,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
     return false;
 }
 
-static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+static void ggml_vk_synchronize(ggml_backend_vk_context * ctx, bool blocking) {
     VK_LOG_DEBUG("ggml_vk_synchronize()");
 
     bool do_transfer = !ctx->compute_ctx.expired();
@@ -17589,7 +17595,7 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
                 ctx->device->compute_queue.queue.submit({}, ctx->fence);
             }
         }
-        ggml_vk_wait_for_fence(ctx);
+        ggml_vk_wait_for_fence(ctx, blocking);
         ctx->submit_pending = false;
         ctx->batch_timer_has_last_end = false;
         if (cmd_buf) {
@@ -18067,7 +18073,8 @@ static int32_t find_first_set(uint32_t x) {
     return ret;
 }
 
-static ggml_status ggml_vk_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph, bool defer_final_submit) {
+static ggml_status ggml_vk_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph, bool defer_final_submit,
+                                              bool emit_trailing_barrier = true) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
@@ -18523,7 +18530,7 @@ static ggml_status ggml_vk_graph_compute_impl(ggml_backend_t backend, ggml_cgrap
     }
 
     if (defer_final_submit) {
-        if (!ctx->compute_ctx.expired() &&
+        if (emit_trailing_barrier && !ctx->compute_ctx.expired() &&
             (!ctx->unsynced_nodes_written.empty() || !ctx->unsynced_nodes_read.empty())) {
             compute_ctx = ctx->compute_ctx.lock();
             ggml_vk_sync_buffers(ctx, compute_ctx);
@@ -21429,12 +21436,23 @@ bool vk_event_is_ready(ggml_backend_t backend, ggml_backend_event_t event) {
     }
 }
 
-ggml_status vk_graph_record_async(ggml_backend_t backend, ggml_cgraph * cgraph) {
+ggml_status vk_graph_record_async(ggml_backend_t backend, ggml_cgraph * cgraph, bool emit_trailing_barrier) {
     if (!backend || !ggml_backend_is_vk(backend) || !cgraph) {
         return GGML_STATUS_FAILED;
     }
     return ggml_vk_guard("vk_graph_record_async", [&] {
-        return ggml_vk_graph_compute_impl(backend, cgraph, /*defer_final_submit=*/true);
+        return ggml_vk_graph_compute_impl(backend, cgraph, /*defer_final_submit=*/true, emit_trailing_barrier);
+    });
+}
+
+void vk_backend_synchronize_blocking(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_vk(backend) || !backend->context) {
+        return;
+    }
+    ggml_vk_guard("vk_backend_synchronize_blocking", [&] {
+        auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
+        ggml_vk_synchronize(ctx, /*blocking=*/true);
+        ggml_vk_graph_cleanup(ctx);
     });
 }
 

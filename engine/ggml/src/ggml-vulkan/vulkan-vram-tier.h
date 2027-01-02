@@ -94,10 +94,19 @@ bool vk_event_is_ready(ggml_backend_t backend, ggml_backend_event_t event);
 // Records cgraph into backend's open compute command buffer without closing/submitting on
 // last_node, suppressing node/byte/flops_submit/almost_ready splits while keeping pre_flush
 // pacing on max_flops_per_submit overflow.
-// Emits a barrier and clears dangling unsynced node pointers before returning so trailing
-// transfers, scatter-add, timestamps, and event_record coalesce into one vkQueueSubmit.
+// Clears dangling unsynced node pointers before returning so trailing transfers, scatter-add,
+// timestamps, and event_record coalesce into one vkQueueSubmit. When emit_trailing_barrier is
+// true (default), also emits a compute+transfer barrier before returning; callers may pass false
+// only when the immediately following recorded op on the same compute context unconditionally
+// emits ggml_vk_sync_buffers (or ggml_vk_sync_host via synchronize) before reading graph outputs.
 // Requires no abort_callback on the private tier backend (an abort triggers full sync+cleanup).
-ggml_status vk_graph_record_async(ggml_backend_t backend, ggml_cgraph * cgraph);
+ggml_status vk_graph_record_async(ggml_backend_t backend, ggml_cgraph * cgraph,
+                                  bool emit_trailing_barrier = true);
+
+// Synchronizes the Vulkan backend and runs graph cleanup, waiting on the final fence via
+// blocking vkWaitForFences instead of CPU busy-spinning so worker threads yield cores to
+// concurrent CPU expert execution and read-ahead I/O.
+void vk_backend_synchronize_blocking(ggml_backend_t backend);
 
 // Records a GPU timestamp begin/end pair (Vulkan 1.0 command-buffer query reset + eTopOfPipe/eBottomOfPipe)
 // into the backend's open compute command buffer. Read back in FIFO submission order after event_synchronize
